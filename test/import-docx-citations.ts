@@ -942,6 +942,33 @@ describe("Additional DOCX field citation formats", () => {
         expect(bec.metadata).to.have.lengthOf(2)
     })
 
+    it("handles additional RefWorks and Bookends field variants", () => {
+        const rw = converter.DocxCitationsParser.fieldCitation(
+            "ADDIN RW.CITE{{doc:6240fddd8f08eceebc6f55a6 OMS 2022; 290 Fredriksen,J.C. 2001/f, p.277}}",
+            true,
+            true,
+        )
+        expect(rw.format).to.equal("refworks")
+        expect(Object.keys(rw.entries || {})).to.have.lengthOf(2)
+        expect(rw.metadata?.[1].locator).to.equal("277")
+
+        const bec = converter.DocxCitationsParser.fieldCitation(
+            "ADDIN BEC{%Smith 2004; Bolter and Grusin, 2002, Remediation \\ 30-31\\; Preston, 1993, #18625; Seruga et al., [28], Nat Rev Cancer, 8, 887-99}",
+            true,
+            true,
+        )
+        expect(bec.format).to.equal("bec")
+        expect(Object.keys(bec.entries || {})).to.have.lengthOf(4)
+        expect(bec.metadata).to.have.lengthOf(4)
+        expect(bec.metadata?.[1].locator).to.equal("30-31")
+        for (const entry of Object.values(bec.entries || {})) {
+            const container = entry.fields.journaltitle
+            if (container) {
+                expect(JSON.stringify(container)).to.not.include("#18625")
+            }
+        }
+    })
+
     it("parses older EndNote MDL records and byte-swapped fldData", () => {
         const mdlInstr =
             " ADDIN EN.CITE <EndNote><Cite><Author>Kaleta</Author><Year>2003</Year>" +
@@ -982,6 +1009,40 @@ describe("Additional DOCX field citation formats", () => {
         expect(
             swappedResult.entries && Object.keys(swappedResult.entries),
         ).to.have.lengthOf(1)
+    })
+
+    it("parses XML-escaped inline BibusRef and REFMGR.CITE in full-document parse()", () => {
+        const escapeXml = (s: string) =>
+            s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        const bibusPayload =
+            "<Id>81</Id><Identifier>Smith2000</Identifier>" +
+            "<BibliographicType>ARTICLE</BibliographicType>" +
+            "<Author>Smith, A B</Author><Title>Inline Bibus</Title>" +
+            "<Journal>Example Journal</Journal><Year>2000</Year>"
+        const refmanPayload =
+            "<Refman><Cite><Author>Jones</Author><Year>2001</Year><RecNum>77</RecNum>" +
+            '<MDL Ref_Type="Journal"><Title_Primary>Inline Refman</Title_Primary>' +
+            "<Authors_Primary>Jones,A.</Authors_Primary></MDL></Cite></Refman>"
+        const docXml = `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>${escapeXml("ADDIN BibusRef" + bibusPayload)}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(1)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>
+    <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>${escapeXml("ADDIN REFMGR.CITE " + refmanPayload)}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(2)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>
+  </w:body>
+</w:document>`
+        const result = converter.parseDocxCitations(docXml)
+        const titles = Object.values(result.entries).map(
+            (entry) => entry.fields.title,
+        )
+        expect(Object.keys(result.entries)).to.have.lengthOf(2)
+        expect(titles).to.not.include(undefined)
+        expect(
+            result.warnings.some(
+                (w) =>
+                    w.type === "refmgr_no_xml" ||
+                    w.type === "refmgr_missing_xml",
+            ),
+        ).to.equal(false)
     })
 
     it("treats bibliography reference-list fields as bibliography, not citations", () => {

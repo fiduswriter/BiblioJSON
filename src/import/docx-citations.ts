@@ -38,11 +38,11 @@
  *   - Bibus                 `ADDIN BibusRef<Id>…` — inline XML fields.
  *
  *   - RefWorks Write-N-Cite `ADDIN RW.CITE{{id Author Year; …}}` — field
- *                           codes carry ids/author/year; the companion
- *                           rendered bibliography is kept by the DOCX importer.
+ *                           codes carry ids/author/year (sometimes locators);
+ *                           full records exist only in rendered RW.BIB text.
  *
- *   - BEC                   `ADDIN BEC{Author, Year, Journal, …}` — shorthand
- *                           author/year/journal/page fields.
+ *   - Bookends (BEC)        `ADDIN BEC{Author, Year, Journal, …}` — shorthand
+ *                           author/year/journal/page and locator fields.
  *
  *   - Citavi                `<w:sdt>` wrapping `ADDIN CitaviPlaceholder
  *                           {base64}`.  The base64-decoded JSON contains a
@@ -97,8 +97,9 @@ export interface DocxCitationsParseResult {
 
 /**
  * Mutable accumulator passed to static extraction methods when processing
- * multiple document elements in a single pass.  All four fields are mutated
- * in place as entries are discovered and keys are deduplicated.
+ * multiple document elements in a single pass.  Its arrays, seen-key set and
+ * raw-id map are mutated in place as entries are discovered and keys are
+ * deduplicated.
  */
 export interface CitationAccumulator {
     entries: EntryObject[]
@@ -230,7 +231,7 @@ export interface CitationItemMetadata {
 
 export interface CitationResult {
     isCitation: boolean
-    format?: string // e.g., "zotero", "mendeley_v3", "endnote", "citavi", "word_native"
+    format?: string // e.g., "zotero", "mendeley_v3", "endnote", "citavi", "word_native", "refmgr", "bibus", "refworks", "bec"
     entries?: Record<number, EntryObject>
     errors?: ErrorObject[]
     warnings?: ErrorObject[]
@@ -402,7 +403,6 @@ export class DocxCitationsParser {
      * Check or extract bibliography rendering region from an SDT block.
      *
      * @param sdtXml - XML string of a single <w:sdt>...</w:sdt> block
-     * @param retrieve - If true, extract data (currently returns empty as bibliographies have no importable data)
      * @returns BibliographyResult indicating whether it's a bibliography
      */
     static sdtBibliography(sdtXml: string): BibliographyResult {
@@ -433,7 +433,7 @@ export class DocxCitationsParser {
      *
      * @param instrText - The concatenated instruction text from w:instrText elements
      * @param retrieve - If true, extract and return full citation data
-     * @param fldData - Optional field data (for EndNote base64 payloads)
+     * @param fldData - Optional base64-encoded field data (for EndNote and Reference Manager)
      * @param options - Optional parser options (e.g., sourcesXml for Word native)
      * @returns CitationResult with format and optionally entries/errors/warnings
      */
@@ -589,7 +589,6 @@ export class DocxCitationsParser {
      * Check or extract bibliography rendering region from a field instruction.
      *
      * @param instrText - The concatenated instruction text
-     * @param retrieve - If true, extract data (currently returns empty as bibliographies have no importable data)
      * @returns BibliographyResult indicating whether it's a bibliography
      */
     static fieldBibliography(instrText: string): BibliographyResult {
@@ -742,7 +741,7 @@ export class DocxCitationsParser {
 
     /**
      * Parse a group of CSL records through CSLParser and merge them into the
-     * accumulator.  Used by the Bibus, Reference Manager, RefWorks and BEC
+     * accumulator.  Used by the Bibus, Reference Manager, RefWorks and Bookends (BEC)
      * field-code formats, which all embed enough data to create CSL items.
      */
     private static addCslRecords(
@@ -911,7 +910,9 @@ export class DocxCitationsParser {
         const { warnings } = acc
         const idx = instrText.toUpperCase().indexOf("BIBUSREF")
         if (idx === -1) return
-        const xml = instrText.slice(idx + "BIBUSREF".length).trim()
+        const xml = DocxCitationsParser.unescapeXmlEntitiesStatic(
+            instrText.slice(idx + "BIBUSREF".length).trim(),
+        )
         if (!xml) {
             warnings.push({ type: "bibus_missing_xml" })
             return
@@ -1008,8 +1009,10 @@ export class DocxCitationsParser {
                 return
             }
         } else {
-            const idx = instrText.search(/<Refman\b/i)
-            if (idx !== -1) xml = instrText.slice(idx)
+            const unescaped =
+                DocxCitationsParser.unescapeXmlEntitiesStatic(instrText)
+            const idx = unescaped.search(/<Refman\b/i)
+            if (idx !== -1) xml = unescaped.slice(idx)
         }
         xml = xml
             .replace(/\0+$/g, "")
@@ -1149,8 +1152,8 @@ export class DocxCitationsParser {
     /**
      * Extract minimal citation entries from RefWorks Write-N-Cite fields
      * (`ADDIN RW.CITE{{id Author Year; ...}}`).  The field format carries only
-     * numeric ids, author names and years; full details live in the companion
-     * RW.BIB rendered bibliography, which the DOCX importer keeps as body text.
+     * item ids, author names and years (sometimes trailing qualifiers); full
+     * bibliographic details live only in the companion rendered RW.BIB text.
      */
     private static extractRefworksData(
         instrText: string,
@@ -1165,26 +1168,35 @@ export class DocxCitationsParser {
         }
         const records: Record<string, CSLEntry> = {}
         const itemRawIds: string[] = []
+        const itemLocators: Array<string | undefined> = []
         for (const segment of m[1].split(";")) {
             const item = segment.trim()
             if (!item) continue
-            const idMatch = /^(\d+)\s+([\s\S]*)$/.exec(item)
+            const idMatch = /^((?:\d+|doc:[A-Za-z0-9_-]+))\s+([\s\S]*)$/i.exec(
+                item,
+            )
             if (!idMatch) continue
-            const numericId = idMatch[1]
+            const idToken = idMatch[1]
             const rest = idMatch[2].trim()
             let authorText = rest
             let year: string | undefined
-            const yearMatch = /^(.*?)\s+((?:18|19|20)\d{2})\s*$/.exec(rest)
+            let locator: string | undefined
+            const yearMatch =
+                /^(.*?)\s+((?:18|19|20)\d{2})(?:\/[^\s,;]*)?(?:,\s*p{1,2}\.?\s*([\d-]+))?\s*$/i.exec(
+                    rest,
+                )
             if (yearMatch) {
                 authorText = yearMatch[1].trim()
                 year = yearMatch[2]
+                locator = yearMatch[3]
             } else {
                 authorText = rest
                     .replace(/\s*\[No\s*Information\]\s*$/i, "")
                     .trim()
             }
-            const rawId = `refworks_${numericId}`
+            const rawId = `refworks_${idToken.replace(/[^A-Za-z0-9]+/g, "_")}`
             itemRawIds.push(rawId)
+            itemLocators.push(locator)
             if (!records[rawId]) {
                 const entry: CSLEntry = { id: rawId, type: "article" }
                 if (authorText && !/^\[No\s*Information\]$/i.test(authorText)) {
@@ -1199,11 +1211,13 @@ export class DocxCitationsParser {
         }
         DocxCitationsParser.addCslRecords(records, acc)
         if (metadata) {
-            for (const rawId of itemRawIds) {
-                metadata.push({
+            itemRawIds.forEach((rawId, i) => {
+                const meta: CitationItemMetadata = {
                     entry_key: acc.cslRawIdToEntryKey.get(rawId) ?? rawId,
-                })
-            }
+                }
+                if (itemLocators[i]) meta.locator = itemLocators[i]
+                metadata.push(meta)
+            })
         }
         if (itemRawIds.length === 0) {
             warnings.push({
@@ -1214,10 +1228,10 @@ export class DocxCitationsParser {
     }
 
     /**
-     * Extract minimal citation entries from `ADDIN BEC{Author, Year, Journal,
-     * Volume, Pages; ...}` fields.  BEC fields only contain abbreviated
-     * citation data; the importer keeps the rendered reference list as body
-     * text alongside the structured citations.
+     * Extract minimal citation entries from Bookends `ADDIN BEC{...}` fields
+     * (`Author, Year, Journal, Volume, Pages; ...` plus temporary `%Author Year`
+     * and `#recordId` variants).  Bookends fields contain abbreviated citation data;
+     * full reference details normally exist only in rendered bibliography text.
      */
     private static extractBecData(
         instrText: string,
@@ -1265,9 +1279,23 @@ export class DocxCitationsParser {
 
         const records: Record<string, CSLEntry> = {}
         const itemRawIds: string[] = []
+        const itemLocators: Array<string | undefined> = []
+        const isLabelToken = (part: string) =>
+            /^(?:#.*|\[.*\])$/.test(part.trim())
         for (const segment of m[1].split(";")) {
-            const cleaned = segment.trim()
+            let cleaned = segment.trim().replace(/^%/, "").trim()
             if (!cleaned) continue
+            let locator: string | undefined
+            const slashIdx = cleaned.indexOf("\\")
+            if (slashIdx !== -1) {
+                const locMatch = /^\\+\s*([^\\]+?)\s*(?:\\.*)?$/.exec(
+                    cleaned.slice(slashIdx),
+                )
+                if (locMatch) {
+                    locator = locMatch[1].trim().replace(/^p{1,2}\.?\s*/i, "")
+                }
+                cleaned = cleaned.slice(0, slashIdx).trim()
+            }
             const parts = splitCommas(cleaned)
             if (parts.length === 0) continue
             let authorText: string | undefined
@@ -1283,6 +1311,11 @@ export class DocxCitationsParser {
                 authorText = parts[0]
                 yearText = parts[1]
                 restStart = 2
+            } else if (parts.length > 1 && isLabelToken(parts[1])) {
+                // Author followed by #RecordId or [numericLabel], optionally
+                // without a year (e.g. Bookends "[n]" label style).
+                authorText = parts[0]
+                restStart = 2
             } else if (/\s(?:18|19|20)\d{2}$/.test(parts[0])) {
                 const ym = /^(.*?)\s+((?:18|19|20)\d{2})$/.exec(parts[0])
                 if (ym) {
@@ -1293,12 +1326,10 @@ export class DocxCitationsParser {
             } else {
                 authorText = parts[0]
                 restStart = 1
-                if (parts[1] && /^(?:18|19|20)\d{2}$/.test(parts[1])) {
-                    yearText = parts[1]
-                    restStart = 2
-                }
             }
-            const remaining = parts.slice(restStart)
+            const remaining = parts
+                .slice(restStart)
+                .filter((part) => part && !isLabelToken(part))
             const journal = remaining[0]
             let volume: string | undefined
             let page: string | undefined
@@ -1316,6 +1347,7 @@ export class DocxCitationsParser {
                 .replace(/^_+|_+$/g, "")
                 .slice(0, 120)}`
             itemRawIds.push(rawId)
+            itemLocators.push(locator)
             if (!records[rawId]) {
                 const entry: CSLEntry = {
                     id: rawId,
@@ -1336,11 +1368,13 @@ export class DocxCitationsParser {
         }
         DocxCitationsParser.addCslRecords(records, acc)
         if (metadata) {
-            for (const rawId of itemRawIds) {
-                metadata.push({
+            itemRawIds.forEach((rawId, i) => {
+                const meta: CitationItemMetadata = {
                     entry_key: acc.cslRawIdToEntryKey.get(rawId) ?? rawId,
-                })
-            }
+                }
+                if (itemLocators[i]) meta.locator = itemLocators[i]
+                metadata.push(meta)
+            })
         }
         if (itemRawIds.length === 0) {
             warnings.push({
@@ -2240,6 +2274,13 @@ export class DocxCitationsParser {
                 if (stack.length === 0) continue
                 const frame = stack.pop()!
                 const instr = frame.instrParts.join("").trim()
+                // Companion EN.CITE.DATA / REFMGR.CITE.DATA fields are nested
+                // carriers of an outer citation field's fldData, not separate
+                // visible citations. Skip them to avoid duplicate parses and
+                // spurious warnings.
+                if (/^(?:ADDIN\s+)?(?:EN|REFMGR)\.CITE\.DATA\b/i.test(instr)) {
+                    continue
+                }
                 DocxCitationsParser.fieldCitation(
                     instr,
                     true,

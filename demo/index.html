@@ -529,7 +529,7 @@
         <!-- ── Document format note (shown only for DOCX / ODT) ────────── -->
         <div id="doc-format-note" style="display:none; background:#fff8e1; border-bottom:1px solid #ffe082; padding:8px 20px; font-size:.78rem; color:#795548;">
             &#128196; <strong>Document mode:</strong> Upload a <span id="doc-format-label">DOCX</span> file using <em>Open file</em> above.
-            Citations from Zotero, Mendeley, EndNote, Citavi, JabRef and LibreOffice native marks will be extracted automatically.
+            Citations from <span id="doc-managers">Zotero, Mendeley, EndNote, Citavi, Word native/JabRef, Reference Manager, Bibus, RefWorks Write-N-Cite, and Bookends (BEC)</span> will be extracted automatically <span id="doc-metadata-note">(RefWorks and Bookends entries have partial metadata from the field codes)</span>.
             Pasting text is not supported for document files.
         </div>
 
@@ -604,6 +604,8 @@
                 var pasteRow = document.getElementById("paste-row")
                 var docNote = document.getElementById("doc-format-note")
                 var docLabel = document.getElementById("doc-format-label")
+                var docManagers = document.getElementById("doc-managers")
+                var docMetadataNote = document.getElementById("doc-metadata-note")
 
                 function updateDocMode() {
                     var fmt = formatSelect ? formatSelect.value : ""
@@ -611,6 +613,16 @@
                     if (pasteRow) pasteRow.style.display = isDoc ? "none" : ""
                     if (docNote) docNote.style.display = isDoc ? "" : "none"
                     if (docLabel) docLabel.textContent = fmt === "odt" ? "ODT" : "DOCX"
+                    if (docManagers) {
+                        docManagers.textContent = fmt === "odt"
+                            ? "Zotero, legacy Mendeley, JabRef, LibreOffice native marks, and EndNote placeholders"
+                            : "Zotero, Mendeley, EndNote, Citavi, Word native/JabRef, Reference Manager, Bibus, RefWorks Write-N-Cite, and Bookends (BEC)"
+                    }
+                    if (docMetadataNote) {
+                        docMetadataNote.textContent = fmt === "odt"
+                            ? "(JabRef and EndNote placeholders produce citation-key/author-year stub entries)"
+                            : "(RefWorks and Bookends entries have partial metadata from the field codes)"
+                    }
                     // Update paste-area placeholder to reflect auto vs. manual mode
                     var pasteInput = document.getElementById("paste-input")
                     if (pasteInput) {

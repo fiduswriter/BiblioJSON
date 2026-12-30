@@ -60,8 +60,9 @@ export interface OdtCitationsParseResult {
 
 /**
  * Mutable accumulator passed to static extraction methods when processing
- * multiple document elements in a single pass.  All four fields are mutated
- * in place as entries are discovered and keys are deduplicated.
+ * multiple document elements in a single pass.  Its arrays, seen-key set and
+ * raw-id map are mutated in place as entries are discovered and keys are
+ * deduplicated.
  */
 export interface CitationAccumulator {
     entries: EntryObject[]

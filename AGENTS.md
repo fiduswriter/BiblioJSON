@@ -65,7 +65,11 @@ src/
 │   ├── tools.ts          # Shared parsing utilities
 │   ├── name-parser.ts    # Author/name parsing
 │   ├── literal-parser.ts # Literal field parsing
-│   └── group-parser.ts   # JabRef group parsing
+│   ├── group-parser.ts   # JabRef group parsing
+│   ├── docx-citations.ts # DOCX citation fields/SDTs (Zotero, Mendeley, EndNote, Citavi, Reference Manager, Bibus, RefWorks, Bookends, Word native)
+│   ├── docx-native.ts    # Word native bibliography source parser
+│   ├── odt-citations.ts  # ODT citation marks and EndNote placeholders
+│   └── odt-native.ts     # LibreOffice native bibliography marks
 ├── export/               # Exporters to various formats
 │   ├── biblatex.ts       # BibLaTeX exporter
 │   ├── const.ts          # Export-specific constants
@@ -153,6 +157,8 @@ The project produces multiple build outputs:
   - `test/fixtures/import/enw/` — ENW fixtures
   - `test/fixtures/import/endnote/` — EndNote XML fixtures
   - `test/fixtures/import/citavi/` — Citavi JSON fixtures
+  - `test/fixtures/import/docx-citations/` — DOCX citation XML fixtures (+ expected JSON, optional `-sources.xml`)
+  - `test/fixtures/import/odt-citations/` — ODT citation mark fixtures (+ expected JSON)
   - `test/fixtures/export/` — BibLaTeX/CSL export fixtures
 - Uses Mocha test framework with Chai assertions
 - Each test compares parser output against expected JSON fixtures
@@ -186,7 +192,7 @@ For comprehensive API documentation, see **[API.md](API.md)**.
 - `CSLExporter` — Export to CSL JSON
 
 **Document Citation Parsers:**
-- `DocxCitationsParser` — Extract citations from DOCX files (Zotero, Mendeley, EndNote, Citavi, Word native, JabRef, Reference Manager, Bibus, RefWorks Write-N-Cite, BEC)
+- `DocxCitationsParser` — Extract citations from DOCX files (Zotero, Mendeley, EndNote, Citavi, Word native, JabRef, Reference Manager, Bibus, RefWorks Write-N-Cite, Bookends `BEC`)
 - `OdtCitationsParser` — Extract citations from ODT files (Zotero, Mendeley, JabRef, LibreOffice native, EndNote)
 
 Both document citation parsers provide:
@@ -206,8 +212,10 @@ compiled bundle `demo/demo.js` (built by `npm run compile_demo`).
 
 ### Features
 
-- **Format selector** — switch input format among BibLaTeX, CSL JSON, RIS, ENW,
-  EndNote XML, and Citavi JSON. The file-input `accept` attribute updates automatically.
+- **Format selector** — switch input format among Auto-detect, BibLaTeX, CSL JSON,
+  RIS, ENW, EndNote XML, Citavi JSON, PubMed `.nbib`, or document files (DOCX / ODT
+  citation extraction via `DocxCitationsParser` / `OdtCitationsParser`). Document
+  mode shows a format-specific list of supported citation managers in the page note.
 - **File upload or paste** — load a bibliography by choosing a file or pasting text
   directly into the paste area.
 - **Option checkboxes** — an options bar below the main toolbar exposes parser and

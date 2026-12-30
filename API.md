@@ -307,7 +307,7 @@ const cslData = exporter.parse()
 
 ### DocxCitationsParser
 
-Extracts bibliographic citations from DOCX document XML. Supports Zotero, Mendeley, EndNote, Citavi, Word native, JabRef, Reference Manager, Bibus, RefWorks Write-N-Cite, and BEC citations.
+Extracts bibliographic citations from DOCX document XML. Supports Zotero, Mendeley, EndNote, Citavi, Word native, JabRef (via Word native sources), Reference Manager (`REFMGR.CITE`), Bibus, RefWorks Write-N-Cite, and Bookends (`BEC`) citations.
 
 #### Constructor
 
@@ -417,7 +417,7 @@ Check or extract bibliography rendering region from an SDT block.
 static sdtBibliography(sdtXml: string): BibliographyResult
 ```
 
-**Note:** Bibliography regions contain no importable source data; `retrieve=true` returns empty entries.
+Returns `{ isBibliography: true, format: "mendeley_v3" }` only when `w:tag w:val` starts with `MENDELEY_BIBLIOGRAPHY_v3_`; otherwise `{ isBibliography: false }`. It performs detection only and returns no bibliography entries. SDTs with other bibliography tags (such as unversioned `MENDELEY_BIBLIOGRAPHY` or Citavi bibliography SDTs) are not matched, so consumers that want rendered bibliography text should retain SDT content independently of this check.
 
 ##### `DocxCitationsParser.fieldCitation()`
 
@@ -457,7 +457,12 @@ static fieldCitation(
 - `refmgr`: Reference Manager (`ADDIN REFMGR.CITE`, `<Refman>` XML in `fldData` or inline)
 - `bibus`: Bibus (`ADDIN BibusRef` inline XML)
 - `refworks`: RefWorks Write-N-Cite (`ADDIN RW.CITE{{...}}`; fields carry ids, author, and year only)
-- `bec`: BEC shorthand (`ADDIN BEC{...}`; fields carry abbreviated author/year/journal/page data only)
+- `bec`: Bookends (`ADDIN BEC{...}`; fields carry abbreviated author/year/journal/page data plus `%`/`#`/label and `\…\` locator variants)
+
+**Extraction limits and fallback for consumers:**
+- `fieldCitation` returns `isCitation: true` with `format: "zotero"` for legacy Zotero fields containing only local-library `uri` pointers without `itemData`, but `entries` is empty. BiblioJSON performs no Zotero API or local-library lookup; preserve the field's rendered display text.
+- Legacy binary `ADDIN REFMAN` fields (local Reference Manager DB paths/IDs inside `QUOTE` fields) are **not** recognized (`isCitation: false`). Keep rendered display/reference-list text.
+- `refworks` (`RW.CITE`) and `bec` (Bookends `BEC`) fields do not embed full records. BiblioJSON creates minimal entries from the available shorthand (and extracts explicit locator values), but titles/full author lists exist only in rendered bibliography text (`RW.BIB` / `ADDIN BB` / plain reference paragraphs). BiblioJSON does not return field display text or parse rendered reference lists into `BibDB`, so consumers must preserve rendered content separately if fidelity matters.
 
 **Examples:**
 
@@ -521,6 +526,19 @@ Check or extract bibliography rendering region from a field instruction.
 static fieldBibliography(instrText: string): BibliographyResult
 ```
 
+Detection-only helper returning `{ isBibliography, format }` (no rendered text or parsed entries). Recognized instruction prefixes:
+
+| Instruction prefix | Returned `format` |
+|--------------------|-------------------|
+| `ADDIN ZOTERO_BIBL` | `zotero` |
+| `ADDIN EN.REFLIST`, `ADDIN REFMGR.REFLIST` | `endnote` (shared branch) |
+| `ADDIN BibusBiblio` | `bibus` |
+| `ADDIN RW.BIB` | `refworks` |
+| `ADDIN Mendeley Bibliography` | `mendeley_legacy` |
+| `BIBLIOGRAPHY` | `word_native` |
+
+Other bibliography markers (for example Bookends `ADDIN BB` or Citavi `ADDIN CITAVI BIBLIOGRAPHY` fields) return `isBibliography: false`; this is not a signal that the field is disposable metadata.
+
 #### Full Document Example
 
 ```typescript
@@ -538,7 +556,7 @@ const { entries, errors, warnings } = parser.parse()
 
 ### OdtCitationsParser
 
-Extracts bibliographic citations from ODT document XML (content.xml). Supports Zotero, Mendeley, JabRef, LibreOffice native, and EndNote citations.
+Extracts bibliographic citations from ODT document XML (content.xml). Supports Zotero, legacy Mendeley, JabRef (stub entries from citation keys), LibreOffice native bibliography marks, and EndNote `{Author, Year #RecNum}` placeholders (stub entries).
 
 #### Constructor
 
@@ -899,7 +917,7 @@ type BibDB = Record<number, EntryObject>
 
 #### `CitationAccumulator`
 
-Mutable accumulator passed to static extraction methods when processing multiple document elements in a single pass. All four fields are mutated in place as entries are discovered and keys are deduplicated.
+Mutable accumulator passed to static extraction methods when processing multiple document elements in a single pass. All five properties are mutated in place as entries are discovered and keys are deduplicated/resolved.
 
 ```typescript
 interface CitationAccumulator {
@@ -907,6 +925,7 @@ interface CitationAccumulator {
   errors: ErrorObject[]
   warnings: ErrorObject[]
   seenKeys: Set<string>
+  cslRawIdToEntryKey: Map<string, string>
 }
 ```
 

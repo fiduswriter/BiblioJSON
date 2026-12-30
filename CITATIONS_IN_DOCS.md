@@ -1,7 +1,12 @@
 
 ## Extracting Citations from ODT and DOCX Files
 
-Word processor documents that use citation managers embed bibliographic data as structured fields or reference marks directly in the document XML. This section documents the formats used by each major citation manager, which is useful context when building tools that extract or convert such citations.
+Word processor documents that use citation managers embed bibliographic data as structured fields or reference marks directly in the document XML — or, for some older managers, store only local-library identifiers plus rendered text. This document describes the formats used by citation managers and what BiblioJSON's `DocxCitationsParser` and `OdtCitationsParser` extract from them.
+
+> **What BiblioJSON does and does not return**
+> - `DocxCitationsParser` / `OdtCitationsParser` return a `BibDB` (`entries`), `errors`, `warnings`, and (for static methods with `retrieveMetadata=true`) citation-level `metadata` (entry keys, prefixes, suffixes, locators, author flags). They do **not** return the rendered field display text.
+> - `fieldBibliography()` and `sdtBibliography()` are **detection helpers only**. They do not parse rendered bibliography paragraphs into `BibDB` entries and do not extract full bibliographic metadata from rendered reference lists.
+> - When a field embeds complete records (standard Zotero, Mendeley, EndNote traveling-library XML, Citavi `Reference` objects, `REFMGR.CITE`, Bibus `BibusRef`), BiblioJSON can create full entries without access to the original manager library. When a field contains only pointers to a local library or abbreviated shorthand (Zotero local-URI-only fields, legacy binary `REFMAN`, RefWorks `RW.CITE`, Bookends `BEC`), full metadata is not available from that field alone. Consumers should therefore preserve the rendered field display and/or rendered bibliography text when keeping document fidelity matters.
 
 This document covers two aspects of citation data:
 1. **Bibliographic data**: The full metadata for each reference (author, title, year, etc.)
@@ -29,6 +34,51 @@ DOCX files are ZIP archives. Citations are stored inside `word/document.xml` usi
 ```
 
 A parser must collect all `<w:instrText>` content within a field (from `begin` to `separate`) before attempting to parse it.
+
+### Practical DOCX parsing pitfalls (observed in real submission files)
+
+- **XML entities and inline payloads**: `parseDocxCitations(documentXml)` receives the raw `word/document.xml` string, so inline XML in `<w:instrText>` is still entity-escaped (`&lt;EndNote&gt;`, `&lt;Refman&gt;`, `&lt;Id&gt;`). BiblioJSON's inline EndNote, Reference Manager, and Bibus extractors unescape entities before extracting tags. `fieldCitation(instrText, ...)` accepts concatenated `instrText` (typically DOM `textContent`, already unescaped once, or raw text); its inline extractors also apply one unescape pass defensively.
+- **`separate` is not guaranteed**: Standard fields usually have `begin` → `instrText` → `separate` → display runs → `end`, but some fields omit `separate` and cached display (notably some RefWorks `RW.CITE` fields). `DocxCitationsParser.parse()` calls `fieldCitation` on completed field frames even when no `separate` was seen. Consumers with their own field state machine should not accidentally discard top-level citation fields just because they have no `separate`.
+- **Nested fields and `.DATA` carriers**: EndNote fields often wrap an inner `ADDIN EN.CITE.DATA` field inside an outer `ADDIN EN.CITE` field (Reference Manager documents can contain analogous `.DATA` companions). The inner field is a carrier of `fldData`, not a second visible citation; BiblioJSON's instance parser skips `.DATA` frames when building `entries`. Legacy binary `ADDIN REFMAN` fields can themselves be nested inside `QUOTE` fields.
+- **`w:fldData` placement and encodings**: `w:fldData` may be a child of `<w:fldChar w:fldCharType="begin">` (sometimes both an outer and nested `begin` carry identical copies) or appear in its own run. BiblioJSON's instance parser recognizes both nested and sibling-run forms and passes base64 `fldData` to `fieldCitation`. For EndNote and Reference Manager, decoded payloads can be UTF-8 XML, XML padded with trailing NUL bytes, byte-swapped/UTF-16 byte sequences, or UTF-16LE/BE XML; `decodeFieldDataXmlStatic` handles these. By contrast, Bibus `BibusRef` fields have a tiny `w:fldData` whose decoded content is just the UTF-16LE marker `"bibusMeCitation"` — the actual metadata is in `instrText`.
+- **Field markers cross runs, paragraphs, and tracked-change wrappers**: `instrText` can be split across dozens of runs; `begin`, `instrText`, `separate`, and `end` can be split across `<w:ins>`/`<w:del>` wrappers and direct runs, across multiple paragraphs, or one wrapper can contain the `end` of one field and the `begin` of the next. Maintain one field stack in document order across inline wrappers (rather than resetting the stack on every `<w:ins>` or `<w:p>`), and route text/display to the field currently active at the time it is emitted. `DocxCitationsParser.parse()` tokenizes `fldChar`/`instrText`/`fldData` events in XML document order without resetting at wrapper boundaries.
+- **Do not confuse bibliography or wrapper fields with citations**: `ZOTERO_BIBL`, `ADDIN EN.REFLIST`, `ADDIN REFMGR.REFLIST`, `ADDIN Mendeley Bibliography`, `ADDIN BibusBiblio`, `ADDIN RW.BIB`, Word's `BIBLIOGRAPHY` field, and Bookends' `ADDIN BB` bibliography wrappers are not in-text citation fields. Generic prefixes such as `ADDIN ` or the substring `BIBLIOGRAPHY`/`EN.REF` alone are not sufficient to classify a citation.
+
+#### DOCX format strings returned by BiblioJSON static helpers
+
+`DocxCitationsParser.fieldCitation()` returns these `format` values when `isCitation` is `true`:
+
+| `format` | Field instruction prefix | Payload source | Metadata completeness |
+|----------|--------------------------|----------------|-----------------------|
+| `zotero` | `ADDIN ZOTERO_ITEM` (normally followed by `CSL_CITATION`) | Inline JSON in `instrText` | Full `itemData` when present; older local-URI-only fields have no `itemData` and yield no entries |
+| `mendeley_legacy` | `ADDIN CSL_CITATION` or `CSL_CITATION` | Inline JSON in `instrText` | Full `itemData` when present |
+| `endnote` | `ADDIN EN.CITE` (including `EN.CITE.DATA` if passed directly to the static method) | Inline XML or `fldData` (`<record>` or `<MDL>`) | Full traveling-library fields (some very old/sparse records omit fields such as author) |
+| `citavi` | `ADDIN CitaviPlaceholder` | Base64 JSON in `instrText` (or `sdtCitation` for modern SDTs) | Full entries when embedded `Reference` objects exist |
+| `word_native` | `CITATION ` | Key in `instrText`; metadata in `customXml/item1.xml` via `options.sourcesXml` | Full source metadata if `sourcesXml` is supplied and contains the key |
+| `refmgr` | `ADDIN REFMGR.CITE` | `<Refman>` XML in `fldData` or inline | Bibliographic fields from `<MDL>`; citation-level prefix/locator/suffix not currently extracted |
+| `bibus` | `ADDIN BibusRef` | Inline flat XML tags after prefix | Bibliographic fields from tags; `CitationRanges` not mapped to locator |
+| `refworks` | `ADDIN RW.CITE` | `{{id Author Year; …}}` in `instrText` | **Partial**: IDs, author, and year (plus optional trailing page locator); no titles/journals in field |
+| `bec` | `ADDIN BEC{` (Bookends) | Shorthand string in `instrText` | **Partial**: author/year/journal/volume/page shorthand (plus `%` / label variants and `\…\` locators); no titles |
+
+`DocxCitationsParser.sdtCitation()` handles two SDT `w:tag` prefixes:
+
+- `MENDELEY_CITATION_v3_` → `format: "mendeley_v3"`, base64 CSL-JSON after the prefix.
+- `CitaviPlaceholder#` → `format: "citavi"`, base64 JSON taken from `ADDIN CitaviPlaceholder...` inside `w:sdtContent`. It requires embedded `Reference` objects; UUID-only Citavi payloads produce a warning and no entries.
+
+`DocxCitationsParser.sdtBibliography()` currently recognizes only `w:tag` values starting with `MENDELEY_BIBLIOGRAPHY_v3_` (`format: "mendeley_v3"`). Other bibliography SDTs (e.g. an unversioned `MENDELEY_BIBLIOGRAPHY` tag or Citavi bibliography SDTs) return `isBibliography: false` from this helper, so consumers that want to preserve rendered bibliography text should also keep rendered SDT/field content rather than treating an unrecognized SDT as disposable metadata.
+
+`DocxCitationsParser.fieldBibliography()` returns `isBibliography: true` for these instruction prefixes:
+
+| Prefix | Returned `format` |
+|--------|-------------------|
+| `ADDIN ZOTERO_BIBL` | `zotero` |
+| `ADDIN EN.REFLIST`, `ADDIN REFMGR.REFLIST` | `endnote` (shared branch) |
+| `ADDIN BibusBiblio` | `bibus` |
+| `ADDIN RW.BIB` | `refworks` |
+| `ADDIN Mendeley Bibliography` | `mendeley_legacy` |
+| `BIBLIOGRAPHY` | `word_native` |
+
+---
 
 ### Background: ODT reference marks
 
@@ -384,14 +434,13 @@ Key observations from the real-world DOCX:
 > style information across document editing sessions. A typical entry looks like:
 >
 > ```xml
-<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ZOTERO_PREF_1"><vt:lpwstr>&lt;data data-version="3" zotero-version="5.0.96.3"&gt;&lt;session id="RYC4roRa"/&gt;&lt;style id="http://www.zotero.org/styles/apa" locale="en-US" hasBibliography="1" bibliographyStyleHasBeenSet="1"/&gt;&lt;prefs&gt;&lt;pref name="fieldType" value="Field"/&gt;&lt;/prefs&gt;&lt;/data&gt;</vt:lpwstr></property>
-```
+> <property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ZOTERO_PREF_1"><vt:lpwstr>&lt;data data-version="3" zotero-version="5.0.96.3"&gt;&lt;session id="RYC4roRa"/&gt;&lt;style id="http://www.zotero.org/styles/apa" locale="en-US" hasBibliography="1" bibliographyStyleHasBeenSet="1"/&gt;&lt;prefs&gt;&lt;pref name="fieldType" value="Field"/&gt;&lt;/prefs&gt;&lt;/data&gt;</vt:lpwstr></property>
+> ```
 >
 > Note that the inner `<data>` element is **serialized XML** stored as text inside the
 > `<vt:lpwstr>` element. The angle brackets are escaped as `&lt;` and `&gt;`. To parse
 > the metadata, you must first extract the text content of `<vt:lpwstr>`, then decode
 > the XML entities, and finally parse the resulting XML string.
-> ```
 >
 > The `<data>` element (after unescaping from `<vt:lpwstr>`) contains:
 >
@@ -418,6 +467,20 @@ Key observations from the real-world DOCX:
 >
 > **Note**: ONLYOFFICE 9.3.0.140 omits the `docProps/custom.xml` file entirely when
 > saving Zotero DOCX files. Parsers should not rely on the presence of this metadata.
+
+#### Legacy Zotero local-library-only fields (DOCX)
+
+Older Zotero fields exist that do not contain CSL-JSON `itemData` records at all:
+
+```xml
+<w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM {"citationID":"1dd8vjrdhf","citationItems":[{"uri":["http://zotero.org/users/local/qVEtgPhH/items/NE4P96MM"]}]} </w:instrText>
+```
+
+Characteristics observed in real files:
+- Prefix is `ADDIN ZOTERO_ITEM`, sometimes **without** the `CSL_CITATION` token and space before the JSON object.
+- `citationItems[]` contains only `uri` (a machine-specific `users/local/...` Zotero URI) or `id` plus `uris`, with **no `itemData`**.
+- `BiblioJSON` recognizes the field (`isCitation: true`, `format: "zotero"`), but `extractCslJsonData` skips items without `itemData`, so `entries` is empty (and `metadata` has no entries for them). BiblioJSON performs no Zotero API or local-library lookup and cannot resolve `users/local/...` URIs on another machine.
+- Consumers must fall back to the rendered field display text for these citations. The companion `ADDIN ZOTERO_BIBL` field's rendered bibliography text likewise has to be kept from the document if full reference text is needed.
 
 #### Zotero (ODT)
 
@@ -560,7 +623,7 @@ The base64-decoded payload is a CSL-JSON-based structure with Mendeley-specific 
 
 Key differences from the legacy format: the `citationID` starts with `MENDELEY_CITATION_` (followed by a UUID), there is no `mendeley` sub-object, and the per-item `itemData` may include a full `abstract` field.
 
-The bibliography is a `<w:sdt>` with `w:tag w:val="MENDELEY_BIBLIOGRAPHY"` — no encoded data, just a fixed marker string. The rendered bibliography text is in `w:sdtContent`:
+The bibliography is a `<w:sdt>` with a `MENDELEY_BIBLIOGRAPHY` tag — no encoded reference data, only rendered bibliography text in `w:sdtContent`. Observed tags include the unversioned `w:tag w:val="MENDELEY_BIBLIOGRAPHY"` shown below as well as versioned `MENDELEY_BIBLIOGRAPHY_v3_...` tags. Note that `sdtBibliography()` currently matches only the `MENDELEY_BIBLIOGRAPHY_v3_` prefix; an unversioned tag returns `isBibliography: false` from that helper, so consumers should still retain its rendered content.
 
 ```xml
 <w:sdt>
@@ -652,7 +715,7 @@ Note: EndNote does not appear to have explicit fields for locator type (label) o
 
 #### EndNote (DOCX)
 
-EndNote uses `ADDIN EN.CITE` with a nested `<EndNote><Cite>...</Cite></EndNote>` XML payload. This payload appears in one of two forms in the same file:
+EndNote uses `ADDIN EN.CITE` with a nested `<EndNote><Cite>...</Cite></EndNote>` XML payload. Several payload encodings exist and can be mixed within one document:
 
 **Inline form** — the XML is entity-escaped directly in `w:instrText`:
 
@@ -685,7 +748,7 @@ EndNote uses `ADDIN EN.CITE` with a nested `<EndNote><Cite>...</Cite></EndNote>`
 ... (separator, rendered text, and outer end follow) ...
 ```
 
-The base64 decodes to the same `<EndNote><Cite>...</Cite></EndNote>` structure. All three forms can appear in the same document. A parser should look for either `ADDIN EN.CITE` or `ADDIN EN.CITE.DATA` in `w:instrText` and read the base64 payload from the `w:fldData` of the preceding `begin` marker.
+In modern files the base64 decodes to the same `<EndNote><Cite>...</Cite></EndNote>` structure. In real corpus files, `w:fldData` payloads were also observed with trailing NUL padding, UTF-16 encodings, and byte-swapped 16-bit units (e.g. the decoded byte pairs begin `E<dnoNet` instead of `<EndNote`); BiblioJSON's field-data decoder normalizes these. All forms can appear in the same document. For the outer `ADDIN EN.CITE` frame, read `w:fldData` from that outer `begin` marker (or the sibling `w:fldData` run handled by `DocxCitationsParser.parse()`). The nested `ADDIN EN.CITE.DATA` frame is a data carrier for that outer field: BiblioJSON's instance parser skips `.DATA` frames rather than emitting a second citation.
 
 The decoded XML structure (shown unescaped for readability):
 
@@ -730,7 +793,41 @@ The decoded XML structure (shown unescaped for readability):
 
 Key fields: `<RecNum>` is the record number in the local EndNote library; `<foreign-keys>` carries the library database ID and a GUID; `<Prefix>` is optional citation prefix text. Multiple simultaneous citations use multiple `<Cite>` elements inside the single `<EndNote>` root.
 
-**Important: `<pages>` is a reference field, not a citation locator.** The `<pages>` element inside `<record>` stores the page range of the published article (e.g. `<pages>337-360</pages>`). It must **not** be confused with the `<Pages>` element that can appear as a direct child of `<Cite>` (outside `<record>`), which *is* a per-citation locator. A parser must restrict its locator search to the portion of the `<Cite>` element that precedes the `<record>` block.
+**Older `<MDL>` inline record form (supported):** Some older EndNote Word documents use `<Cite>` with uppercase summary elements (`<Author>`, `<Year>`, `<RecNum>`) and an embedded `<MDL>` element with uppercase flat tags instead of a lowercase `<record>` block:
+
+```xml
+<EndNote>
+  <Cite>
+    <Author>Kaleta</Author>
+    <Year>2003</Year>
+    <RecNum>55</RecNum>
+    <MDL>
+      <REFERENCE_TYPE>0</REFERENCE_TYPE>
+      <ACCESSION_NUMBER>14522700</ACCESSION_NUMBER>
+      <VOLUME>32</VOLUME><NUMBER>5</NUMBER><YEAR>2003</YEAR>
+      <DATE>Oct</DATE><PAGES>435-61</PAGES>
+      <AUTHOR_ADDRESS>Klinik für Vögel ...</AUTHOR_ADDRESS>
+      <AUTHORS><AUTHOR>Kaleta, E. F.</AUTHOR><AUTHOR>Taday, E. M.</AUTHOR></AUTHORS>
+      <TITLE>Avian host range of Chlamydophila spp. ...</TITLE>
+      <SECONDARY_TITLE>Avian Pathol</SECONDARY_TITLE>
+      <KEYWORDS><KEYWORD>Animals</KEYWORD><KEYWORD>Bird Diseases</KEYWORD></KEYWORDS>
+      <URL>http://www.ncbi.nlm.nih.gov/...</URL>
+    </MDL>
+  </Cite>
+</EndNote>
+```
+
+BiblioJSON maps `<MDL>` into an `EndNoteRecord` before running `EndNoteParser`:
+- `<RecNum>` is read from the `<Cite>` header (`<RecNum>`/`RecNum` fallback); `<ACCESSION_NUMBER>` is only used as an accession field, not as the citation record key.
+- `<AUTHORS><AUTHOR>` → `contributors.authors.author`; `<EDITORS>`/`<SECONDARY_AUTHORS><EDITOR>` → editors.
+- `<TITLE>`/`<SECONDARY_TITLE>`/`<TERTIARY_TITLE>`/`<SHORT_TITLE>` → title/journal fields (`<SECONDARY_TITLE>` supplies the journal title when `<TITLE>` is the article title and `<booktitle>` is not set).
+- `<YEAR>` (or a 4-digit year inside `<DATE>`) → `<dates><year>`.
+- `<VOLUME>`, `<NUMBER>`, `<ISSUE>`, `<PAGES>`, `<EDITION>`, `<PUBLISHER>`, `<PLACE>`/`<PUB_LOCATION>`, `<ISBN>`, `<ISSN>`, `<ABSTRACT>`, `<LANGUAGE>`, `<AUTHOR_ADDRESS>`, `<KEYWORDS><KEYWORD>`, `<URL>` and `<DOI>` (as electronic resource number) are mapped to their corresponding `EndNoteRecord` fields.
+- `REFERENCE_TYPE` numeric codes map to EndNote reference type names (`0`/`17` → Journal Article, `1` → Book, `2` → Book Section, `3` → Thesis, etc.; unknown codes fall back to `Generic` if present). If an older record omits author/title/date fields, `EndNoteParser` still emits an entry where possible and records `missing_required_field` warnings; BiblioJSON never drops a file because of such warnings.
+
+
+
+**Important: `<pages>` is a reference field, not a citation locator.** The `<pages>` element inside `<record>` stores the page range of the published article (e.g. `<pages>337-360</pages>`). It must **not** be confused with the `<Pages>` element that can appear as a direct child of `<Cite>` (outside `<record>` or `<MDL>`), which *is* a per-citation locator. A parser must restrict its locator search to the portion of the `<Cite>` element that precedes the `<record>` or `<MDL>` block.
 
 **`<pub-dates>` is unreliable free-text.** EndNote allows users to type arbitrary text in the publication-date field, so the content of `<pub-dates><date>` cannot be relied upon to conform to any fixed format. Real-world examples include:
 
@@ -792,6 +889,219 @@ EndNote does not integrate with ODT using live field codes. Instead, it uses a "
 The format is `{Author, Year #RecordNumber}`. The document is processed by EndNote's "Format Paper" function, which replaces these text strings with formatted citations and appends a static bibliography. No live reference marks are created. 
 
 **Citation item metadata**: The plain-text placeholder format does not support locators, prefixes, suffixes, or other citation-specific metadata. These must be added manually to the document text after formatting is complete. See [https://endnotee.w.uib.no/endnote-og-andre-tekstbehandlere/](https://endnotee.w.uib.no/endnote-og-andre-tekstbehandlere/)
+
+---
+
+### Reference Manager (ResearchSoft / Thomson Reuters / Clarivate)
+
+Reference Manager (RefMan) predates and overlaps EndNote's ecosystem. Its Word fields come in two very different generations that must not be confused:
+
+- **`ADDIN REFMGR.CITE`** with `<Refman><Cite>…<MDL>…` XML (supported by BiblioJSON, `format: "refmgr"`).
+- **Legacy binary `ADDIN REFMAN`** escape-packed field strings (currently **not** supported by BiblioJSON).
+
+#### Reference Manager DOCX `REFMGR.CITE` (supported)
+
+`REFMGR.CITE` embeds structured `<Refman><Cite>` XML. As with EndNote, the XML may be inline in `w:instrText` or base64-encoded in `w:fldData`:
+
+```xml
+<!-- fldData form: base64 payload on the begin marker, instruction is just ADDIN REFMGR.CITE -->
+<w:r>
+  <w:fldChar w:fldCharType="begin">
+    <w:fldData xml:space="preserve">PFJlZm1hbj48Q2l0ZT48QXV0aG9yPk1hbG1iZXJnPC9BdXRob3I+...</w:fldData>
+  </w:fldChar>
+</w:r>
+<w:r><w:instrText xml:space="preserve"> ADDIN REFMGR.CITE </w:instrText></w:r>
+<w:r><w:fldChar w:fldCharType="separate"/></w:r>
+<w:r><w:t>(Malmberg et al., 1995)</w:t></w:r>
+<w:r><w:fldChar w:fldCharType="end"/></w:r>
+```
+
+The other form puts `<Refman>…` directly after `ADDIN REFMGR.CITE` inside `w:instrText` (XML-escaped in `document.xml`, like any `<` character inside field instruction text):
+
+```xml
+<w:instrText xml:space="preserve"> ADDIN REFMGR.CITE &lt;Refman&gt;&lt;Cite&gt;&lt;Author&gt;Krinsley&lt;/Author&gt;…&lt;/Cite&gt;&lt;/Refman&gt;</w:instrText>
+```
+
+Decoded `<Refman>` XML has this structure:
+
+```xml
+<Refman>
+  <Cite>
+    <Author>Malmberg</Author>
+    <Year>1995</Year>
+    <RecNum>11388</RecNum>
+    <IDText>Randomized trial of insulin-glucose infusion ...</IDText>
+    <MDL Ref_Type="Journal">
+      <Ref_Type>Journal</Ref_Type>
+      <Ref_ID>11388</Ref_ID>
+      <Title_Primary>Randomized trial of insulin-glucose infusion ...</Title_Primary>
+      <Authors_Primary>Malmberg,K.</Authors_Primary>
+      <Authors_Primary>Ryden,L.</Authors_Primary>
+      <Date_Primary>1995/7</Date_Primary>
+      <Periodical>J Am.Coll.Cardiol.</Periodical>
+      <Volume>26</Volume>
+      <Issue>1</Issue>
+      <Start_Page>57</Start_Page>
+      <End_Page>65</End_Page>
+      <Keywords>administration &amp; dosage</Keywords>
+      <Keywords>Aged</Keywords>
+      <Web_URL>PM:7797776</Web_URL>
+      <Misc_3>10.1016/...</Misc_3>
+      <ZZ_JournalFull><f name="System">J Am.Coll.Cardiol.</f></ZZ_JournalFull>
+      <ZZ_WorkformID>1</ZZ_WorkformID>
+    </MDL>
+  </Cite>
+</Refman>
+```
+
+Practical extraction notes:
+- `w:fldData` base64 often includes a trailing NUL byte (`\0`) or other control bytes after `</Refman>`; BiblioJSON strips trailing NULs/control characters before parsing.
+- Fields use regex/tag-level extraction rather than a strict DOM parse, so repeated `<Authors_Primary>` and `<Keywords>` tags and nested `<f>` elements inside `<ZZ_JournalFull>` are handled.
+- Record key/dedup id is the `<RecNum>` from the `<Cite>` header, falling back to `<Ref_ID>` inside `<MDL>` (internal raw CSL id `refmgr_<RecNum>`). CSL `entry_key` is then obtained through `CSLParser`, so `metadata[].entry_key` matches the returned `BibDB` entries.
+- **Metadata mapping into BiblioJSON** (via CSL):
+  - `Title_Primary` (fallback: `<Title>` or header `<IDText>`) → `title`.
+  - Every `<Authors_Primary>` → one author (`Family,Given` or `{literal}` when there is no comma). Editor lists such as `Authors_Secondary` are not currently mapped.
+  - `ZZ_JournalFull` (stripping nested tags like `<f>`), then `Periodical` or `Journal` → journal `container-title`/`journaltitle`.
+  - `Date_Primary` (formats such as `1995/7`, `2001/11/8`) or header `Year` → `date` with year (and month/day when numeric and in range).
+  - `Volume` → `volume`; `Issue` (fallback `Number`) → `issue`; `Pages` or `Start_Page`/`End_Page` → `pages`.
+  - `Publisher` → `publisher`; `Address` → publisher location only for book/chapter types (for journals, `Address` is usually an author affiliation and is not written to `publisher-place`).
+  - `Misc_3` or `DOI` → DOI when a `10.xxxx/...` pattern is present (`[doi]` suffix text after it is ignored). `Web_URL` → URL only when it starts with `http://` or `https://`; identifiers such as `PM:7797776` are currently skipped. `ISBN`/`ISSN` are mapped when present.
+  - `MDL` `Ref_Type` attribute or `<Ref_Type>` child maps `Journal` → `article-journal`, `Book` → `book`, `Book Chapter`/`Book Section`/`Chapter` → `chapter`, `Online Source`/`Webpage`/`Web` → `webpage`, `Thesis` → `thesis`, `Report` → `report`, `Magazine` → `article-magazine`, `Newspaper` → `article-newspaper`; other values fall back to a generic `article` entry type.
+- **Citation item metadata:** BiblioJSON currently populates `metadata` with `entry_key` only for `refmgr` (no per-citation locator, prefix, or suffix extraction). Bibliographic fields that cannot map to the chosen BibLaTeX entry type are skipped by `CSLParser` and reported as `unknown_field` warnings.
+
+**Bibliography field:** `ADDIN REFMGR.REFLIST`. Like EndNote's `EN.REFLIST`, the field can span multiple paragraphs containing rendered reference entries. `fieldBibliography()` recognizes `ADDIN REFMGR.REFLIST` as a bibliography marker (it currently returns `format: "endnote"` from the shared branch), but does **not** convert the rendered entries into BibDB entries.
+
+**ODT:** BiblioJSON's `OdtCitationsParser` does not currently support Reference Manager `REFMGR` reference marks/fields. Note also that `REFMGR.CITE.DATA` companion markers, if present, are `.DATA` carriers rather than separate citations and are excluded by BiblioJSON's full-document parser.
+
+#### Legacy binary `ADDIN REFMAN` fields (currently unsupported)
+
+Older Reference Manager Word output embeds an escape-packed binary record inside `w:instrText`, often nested inside an outer `QUOTE` field:
+
+```text
+Outer field:  QUOTE "(1)" (or QUOTE "")
+Nested field: ADDIN REFMAN ÿ\11\05‘\19\01\00\00\00\03(1)\01\01\00\03\00\00\01\00\00\00\03Tí\12\00A\00‘|…
+              …\5Ch:\5Creferences\5C…\03\00\044499\1ANHS Diabetes 2011 4499 /id\00\1A\00
+Outer separate → visible "(1)" → outer end
+```
+
+What is inside:
+- An embedded file path to the author's local Reference Manager database (for example `h:\references\…`).
+- Numeric local record ids (such as `4499`) and short reference labels (`NHS Diabetes 2011 4499 /id`).
+- Other non-text binary bytes and delimiters. Full author/title/journal XML is **not** embedded in these fields.
+
+BiblioJSON's `fieldCitation()` returns `isCitation: false` for `ADDIN REFMAN` and does not synthesize `BibDB` records from it. `DocxCitationsParser.parse()` ignores those nested frames (because `fieldCitation` returns `isCitation: false`); its surrounding `QUOTE` field is also not a supported citation field, so structured extraction yields no citation node for them. The rendered `(1)` text inside the outer field and any rendered reference list paragraphs at the end of the document are ordinary Word text and should be retained by document converters.
+
+---
+
+### Bibus
+
+Bibus is an open-source reference manager whose Word integration writes `ADDIN BibusRef` fields.
+
+**Citation item metadata:** Bibus XML contains full bibliographic fields, plus a `CitationRanges` element (observed value `"for ranges"`) that is metadata/configuration rather than a concrete page locator. BiblioJSON's Bibus parser does not map `CitationRanges` to `locator`, nor extract per-citation prefixes/suffixes; `metadata` contains only `entry_key` per extracted record.
+
+#### Bibus (DOCX, supported)
+
+Field instruction format (`format: "bibus"`):
+
+```xml
+<w:r><w:fldChar w:fldCharType="begin"/></w:r>
+<w:r>
+  <w:instrText xml:space="preserve">ADDIN BibusRef&lt;Id&gt;81&lt;/Id&gt;&lt;Identifier&gt;Oubre1997&lt;/Identifier&gt;&lt;BibliographicType&gt;ARTICLE&lt;/BibliographicType&gt;&lt;Address&gt;…&lt;/Address&gt;&lt;Author&gt;Oubre, A Y;Carlson, T J;King, S R;Reaven, G M&lt;/Author&gt;&lt;Journal&gt;Diabetologia&lt;/Journal&gt;&lt;Month&gt;May&lt;/Month&gt;&lt;Number&gt;5&lt;/Number&gt;&lt;Pages&gt;614-7&lt;/Pages&gt;&lt;Title&gt;From plant to patient …&lt;/Title&gt;&lt;Volume&gt;40&lt;/Volume&gt;&lt;Year&gt;1997&lt;/Year&gt;&lt;URL&gt;https://…&lt;/URL&gt;&lt;CitationRanges&gt;for ranges&lt;/CitationRanges&gt;&lt;DuplicateInfo&gt;&lt;/DuplicateInfo&gt;</w:instrText>
+</w:r>
+<w:r><w:fldChar w:fldCharType="separate"/></w:r>
+<w:r><w:t>[1]</w:t></w:r>
+<w:r><w:fldChar w:fldCharType="end"/></w:r>
+```
+
+Unusual properties of this format (important for external parsers):
+- **No single root element:** after `ADDIN BibusRef` comes a *sequence* of sibling tags (`<Id>…</Id><Identifier>…</Identifier>…`), not a wrapped `<BibusRef>` document. Wrapping in `<root>…</root>` or extracting tags directly is required.
+- **Occasionally unescaped ampersands in field data:** real Bibus fields contain values like `<Identifier>Goodman&Gilman</Identifier>` with a bare `&`, and strings inside titles that contain special characters. A strict XML parser on the payload can fail. BiblioJSON therefore extracts known tags by name and decodes standard XML entities (`&amp;`, `&lt;`, etc.) per value.
+- **Multiple `<Author>` tags or semicolon lists:** authors are typically separated by semicolons (`Oubre, A Y;Carlson, T J;…`); BiblioJSON collects all `<Author>` tag contents, joins them with `;`, and splits on `;` (parsing `Family, Given` or literal names). Institutional authors with no comma are treated as literal names.
+- **`w:fldData` is not the payload:** observed `BibusRef` fields carry base64 data that decodes to UTF-16LE `"bibusMeCitation"` (30 bytes). Ignore this marker and parse `instrText`.
+
+Field-to-BiblioJSON mapping:
+- `Id` (fallback `Identifier` or `Title`) → stable raw id `bibus_<id>` and `entry_key` via `CSLParser`.
+- `BibliographicType`: `ARTICLE` → `article-journal`; `BOOK` → `book`; `BOOKSECTION`/`CHAPTER`/`INBOOK` → `chapter`; `THESIS` → `thesis`; `REPORT` → `report`; `WWW`/`WEB`/`ELECTRONIC`/`CUSTOM1`–`CUSTOM4` → `webpage`; anything else falls back to generic `article`.
+- `Title` → title; `Journal` → journal title; `Year` + English `Month` names (when year is present) → date; `Volume` → volume; `Number` → issue (`number` in BiblioJSON, mapped from CSL issue for journals); `Pages` → pages.
+- `Publisher` → publisher; `Address` → publisher place for non-article-journal types; `URL` and `DOI` when present. Tags `Custom1`/`Custom2` (seen with dates) and `CitationRanges`/`DuplicateInfo` are not currently mapped into BiblioJSON fields.
+
+**Bibliography field:** `ADDIN BibusBiblio…` — a field containing `<newEntry>` / `<Identifier>` metadata and/or rendered bibliography entries. `fieldBibliography()` recognizes `ADDIN BibusBiblio` (`format: "bibus"`) but does not parse its contents into entries; `fieldCitation()` does **not** classify it as a citation.
+
+**ODT:** `OdtCitationsParser` does not currently implement Bibus citation support.
+
+---
+
+### RefWorks Write-N-Cite
+
+RefWorks's legacy Word plugin (Write-N-Cite) uses `ADDIN RW.CITE` fields and an `ADDIN RW.BIB` bibliography field.
+
+**Citation item metadata in the field:** The `RW.CITE` instruction string contains only local record keys and formatted author/year snippets — no titles, journals, DOIs, or full author lists. Some entries also carry trailing locator text (`/f, p.277`). BiblioJSON extracts what is in the field (`author`, `issued` year, and a page `locator` when explicitly present after `p.`/`pp.`); everything else is only available from the rendered document text.
+
+#### RefWorks (DOCX, partial-metadata support)
+
+Inline field format (`format: "refworks"`):
+
+```xml
+<w:p>
+  <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+  <w:r><w:instrText>ADDIN RW.CITE{{142 Ayonrinde,O.T. 2000}}</w:instrText></w:r>
+  <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+  <w:r><w:t>3</w:t></w:r>
+  <w:r><w:fldChar w:fldCharType="end"/></w:r>
+</w:p>
+```
+
+Multi-reference fields separate items with semicolons:
+
+```text
+ADDIN RW.CITE{{837 Alexander,Eric N. 2004; 838 Blume,Arthur W. 2003; 839 Park,Crystal L. 2004}}
+```
+
+Observed structural details:
+- Fields may omit `separate` and cached display completely (`begin` → `instrText` → `end`), or have a single citation number (`3`, `19`) in the display region. In one real file, the numbers were ordinary text outside the field and the `RW.CITE` field itself had no display.
+- BiblioJSON's instance parser processes instruction-only field frames on `end`, so it emits entries even when there is no `separate`. Document converters that only render fields with `separate` should handle these fields explicitly or they will drop them.
+
+What `extractRefworksData` parses:
+- Leading item id followed by whitespace and text: both numeric ids (`837`) and `doc:<hex>` keys (`doc:6240fddd8f08eceebc6f55a6`) are accepted.
+- Author snippet and trailing 4-digit year (`(18|19|20)xx`); optional `/…` suffix after the year and optional `, p.123` / `, pp.123-4` page qualifier after it. Page qualifiers become `metadata[].locator`.
+- `[No Information]` placeholders: a trailing `[No Information]` is removed (e.g. `Keith,B. [No Information]` yields author `Keith, B.` with no year; a bare `[No Information]` yields no author).
+- Each item produces a minimal BiblioJSON entry via CSL (`bib_type` `article`, with `author` and/or `date` only — **no title, journal, volume, or DOI**) and a `metadata` entry with `entry_key` (and `locator` if extracted). Internal raw id is `refworks_<sanitized-id>` so the same RefWorks id maps to the same entry key across citations. Items that match neither the id shape nor content are skipped; a warning `refworks_no_cites` is emitted only if no items in the field could be parsed.
+
+**Bibliography field (`ADDIN RW.BIB`):** The field's display content holds the full numbered reference list (`References`, then `1. …`, `2. …`, etc.) across multiple paragraphs, potentially including nested `HYPERLINK` fields. `fieldBibliography()` recognizes `ADDIN RW.BIB` (`format: "refworks"`), but BiblioJSON itself **does not parse `RW.BIB` into full entries**. Because the structured entries from `RW.CITE` lack titles and full author lists, document converters should preserve the rendered `RW.BIB` text in the body (or otherwise retain the full reference text) rather than assuming `BibDB` contains complete bibliography records.
+
+**ODT:** `OdtCitationsParser` does not currently implement RefWorks support.
+
+---
+
+### Bookends (BEC)
+
+Bookends by Sonny Software writes `ADDIN BEC{…}` Word field codes (confirmed in Bookends forum examples and real submissions).
+
+**Citation item metadata:** `BEC{…}` strings vary by Bookends version and citation style. Formats observed or documented in Bookends outputs include:
+- Formatted shorthand: `ADDIN BEC{Lear, 2007, Health Aff (Millwood), 26, 409-19}` or `Author, Year, Journal, Volume, Pages` with multiple references separated by `;`.
+- Locator suffix in backslashes: `ADDIN BEC{Author, 2002, Book Title \ 30-31\}` (Bookends uses `\ … \` around the cited page/locator).
+- Record-id-bearing forms: `ADDIN BEC{Preston, 1993, #18625}` or `ADDIN BEC{Preston, 1993, #18625}` with record ids (`#…`) alongside author/year.
+- Label/bracket forms: `ADDIN BEC{Author, [28], Journal, Volume, Pages}` where a numeric bracket label replaces the year position in some citation styles.
+- Temporary/unformatted citations: `ADDIN BEC{%Smith 2004}` (also seen with escaped braces in RTF: `ADDIN BEC\{%Smith 2004\}`).
+
+The format does **not** consistently embed full bibliographic metadata. Authors/titles/journals/publishers beyond the shorthand may only exist in the rendered bibliography.
+
+#### Bookends (DOCX, partial-metadata support)
+
+BiblioJSON's `extractBecData` handles (`format: "bec"`):
+- Multiple references separated by `;` (commas inside parentheses are not split).
+- Leading `%` temporary-citation prefix (`%Smith 2004`).
+- `Author, Year, Journal, Volume, Pages` or `Author, Year, #RecordId` and `Author, [n], Journal, Volume, Pages` orderings; `#…` and `[…]` tokens are skipped rather than misclassified as journal titles.
+- Trailing author/year without commas (`Smith 2004`, `World Health Organization 2010`), and segments where a year appears first when author is omitted.
+- Authors with `et al.` (stripped), ` and ` (split into separate authors), commas (`Family, Given`), or parenthesized organization names (treated as literal names).
+- Backslash-delimited locators `\ 30-31\` → `metadata[].locator` (with leading `p.`/`pp.` stripped). Note: backslash handling splits each item at its first backslash, so complex multi-backslash Bookends field syntax beyond a single locator pair is not fully decoded.
+- Each parsed segment produces a minimal entry (`article-journal` with journal title/volume/pages when a journal is present, otherwise generic `article`; `author` and `date` when available — **no title**). Entries are keyed from a normalized form of the shorthand (`bec_<slug>`) so repeated identical shorthands resolve to the same `entry_key`.
+
+`metadata` contains one item per parsed segment with `entry_key` and optional `locator`.
+
+**Bibliography in observed files:** Rendered reference paragraphs are numbered plain text and may be wrapped by `ADDIN BB` field markers (e.g. `ADDIN BB` followed by `1<tab>Full reference text`). `fieldBibliography()` does **not** classify `ADDIN BB` as a bibliography field; it is neither a citation nor a marker that `DocxCitationsParser` uses. Document converters that drop unknown field results would lose text here, so consumers should preserve rendered display text of unrecognized fields. As with RefWorks, BiblioJSON does not convert the rendered bibliography into full `BibDB` entries — the partial `BEC` entries complement, rather than replace, that rendered text.
+
+**ODT:** `OdtCitationsParser` does not currently implement Bookends `BEC` support. Bookends unformatted temporary citations `{Author, Year #…}` or `BEC` text left in an ODT after unformatted export are plain text, not live BiblioJSON marks.
 
 ---
 
@@ -1065,16 +1375,30 @@ Where `Mor01` is the citation key (stored as `<b:Tag>` in the XML). Word stores 
 
 ### Summary
 
+Two different things are summarized below:
+- **Citation metadata support** describes what citation-level modifiers exist in the manager's storage format itself (not necessarily whether BiblioJSON extracts them today).
+- **ODT inline/bibliography columns** describe ODT integration; "not supported by BiblioJSON" means `OdtCitationsParser` does not parse that manager, even if an external tool or other plugin could read it.
+
 | Manager | DOCX inline | DOCX bibliography | ODT inline | ODT bibliography | Citation metadata support |
-|---------|-------------|-------------------|------------|-----------------|---------------------------|
-| Zotero | `ADDIN ZOTERO_ITEM CSL_CITATION {json} RND<id>` (trailing random ID after JSON) | `ADDIN ZOTERO_BIBL {json} CSL_BIBLIOGRAPHY` | reference mark: `ZOTERO_ITEM CSL_CITATION {json} RND<id>` (trailing random ID after JSON) | `<text:section text:name="ZOTERO_BIBL {json} CSL_BIBLIOGRAPHY RND<id>">` | **Full CSL support**: `locator`, `label`, `prefix`, `suffix`, `suppress-author`, `author-only` |
-| Mendeley Cite (current) | `w:sdt` with `w:tag="MENDELEY_CITATION_v3_{base64json}"` | `w:sdt` with `w:tag="MENDELEY_BIBLIOGRAPHY"` | not supported | not supported | **CSL-based**: `suppress-author`, `author-only`, `composite`; likely supports `locator`, `label`, `prefix`, `suffix` |
-| Mendeley Desktop (legacy) | `ADDIN CSL_CITATION {json}` | `ADDIN Mendeley Bibliography CSL_BIBLIOGRAPHY` | reference mark: `CSL_CITATION {json}` | reference mark: `CSL_BIBLIOGRAPHY` | **Full CSL support**: same as Zotero |
-| EndNote | `ADDIN EN.CITE <EndNote>...</EndNote>` (XML in field) | `ADDIN EN.REFLIST` | `{Author, Year #RecordNum}` plain text only | static text | **Limited**: `<Prefix>`, `<Suffix>`, `<Pages>`; no label or author suppression |
-| Citavi | `w:sdt` wrapping `ADDIN CitaviPlaceholder{base64}` | `w:sdt` wrapping `ADDIN CITAVI BIBLIOGRAPHY` | not supported | not supported | **Partial**: `Prefix` for prefix text; `PageRange` with `StartPage`/`EndPage` (page numbers with `Number`, `OriginalString`, `PrettyString`, numbering type, numeral system); `FormattedText` for rich rendering; suffix/author-suppression unknown |
-| JabRef | no plugin; export to Word's native `CITATION key` via MS Office Bibliography XML | `customXml/item1.xml` in DOCX | reference mark: `JABREF_{key} CID_{n} {id}` (wraps rendered text) | `<text:section text:name="JR_bib">` plain text | **None**: pre-rendered text only |
-| Word native | `CITATION key \l locale` | `BIBLIOGRAPHY` field; sources in `customXml/item1.xml` | not applicable | not applicable | **Very limited**: locale switch `\l`; author/year/title suppression switches unknown |
-| LibreOffice native | not applicable | not applicable | `<text:bibliography-mark>` with data as attributes | `<text:bibliography>` element | **None**: no citation-level metadata |
+|---------|-------------|-------------------|------------|------------------|---------------------------|
+| Zotero (standard) | `ADDIN ZOTERO_ITEM CSL_CITATION {json}` (inline JSON `itemData`) | `ADDIN ZOTERO_BIBL {json} CSL_BIBLIOGRAPHY` | reference mark: `ZOTERO_ITEM CSL_CITATION {json} RND<id>` | `<text:section text:name="ZOTERO_BIBL … CSL_BIBLIOGRAPHY …">` | **Full CSL support**: `locator`, `label`, `prefix`, `suffix`, `suppress-author`, `author-only` — extracted by BiblioJSON |
+| Zotero (legacy local-only) | `ADDIN ZOTERO_ITEM {"citationItems":[{"uri":["http://zotero.org/users/local/…/items/…"]}]}` (no `itemData`) | `ADDIN ZOTERO_BIBL` rendered text | same CSL marks (ODT) | section as above | Local-library pointer only; BiblioJSON recognizes the DOCX field but emits **no entries**; consumer must keep rendered text |
+| Mendeley Cite (current) | `w:sdt` with `w:tag="MENDELEY_CITATION_v3_{base64json}"` | `w:sdt` with `MENDELEY_BIBLIOGRAPHY` tag (versioned `_v3_` or unversioned) | not supported | not supported | **CSL-based**: `suppress-author`, `author-only`, `composite`; `locator`, `label`, `prefix`, `suffix` extracted when present. `sdtBibliography` currently matches only `_v3_` tags |
+| Mendeley Desktop (legacy) | `ADDIN CSL_CITATION {json}` (or `CSL_CITATION`) | `ADDIN Mendeley Bibliography CSL_BIBLIOGRAPHY` | reference mark: `CSL_CITATION {json}` | reference mark: `CSL_BIBLIOGRAPHY` | **Full CSL support**: same as Zotero; `fieldBibliography` matches Mendeley bibliography field |
+| EndNote | `ADDIN EN.CITE`: inline XML (`<record>` or older `<MDL>`), or `w:fldData` with nested `EN.CITE.DATA` | `ADDIN EN.REFLIST` (multi-paragraph rendered text) | `{Author, Year #RecordNum}` plain text only | static text | **Format supports** `<Prefix>`, `<Suffix>`, `<Pages>`, `AuthorYear="1"`; BiblioJSON extracts these. ODT placeholders create stub entries (no full record data) |
+| Citavi | `w:sdt` with `w:tag="CitaviPlaceholder#…"` wrapping `ADDIN CitaviPlaceholder{base64}` (older inline `ADDIN CitaviPlaceholder` also detected) | `w:sdt` wrapping `ADDIN CITAVI BIBLIOGRAPHY` / `ADDIN CITAVI.BIBLIOGRAPHY` | not supported | not supported | **Format supports** `Prefix`, `PageRange` (incl. `NumberingType`/`NumeralSystem`); BiblioJSON extracts `prefix` and `locator` (label mapping inferred for non-zero `NumberingType` values) when embedded `Reference` objects exist |
+| Reference Manager (`REFMGR.CITE`) | `ADDIN REFMGR.CITE` with `<Refman><Cite><MDL>…` XML in `w:fldData` or inline | `ADDIN REFMGR.REFLIST` (rendered field; classified with `format: "endnote"`) | not supported by BiblioJSON | not supported by BiblioJSON | Bibliographic `<MDL>` fields mapped to entries; **BiblioJSON currently returns only `entry_key` in citation metadata** (no prefix/locator/suffix extraction) |
+| Legacy Reference Manager (`REFMAN`) | Nested binary `ADDIN REFMAN` inside `QUOTE` fields: local DB path, record ids and short labels | Rendered reference list text (no parsed XML records) | not supported by BiblioJSON | not supported by BiblioJSON | Binary pointer format; **not currently supported by BiblioJSON** (`isCitation: false`); consumer must preserve rendered text |
+| Bibus | `ADDIN BibusRef<Id>…</Id><Identifier>…` sibling XML tags in `instrText` | `ADDIN BibusBiblio…` (detected by `fieldBibliography` as `bibus`; rendered text) | not supported by BiblioJSON | not supported by BiblioJSON | Full bibliographic tags; **no per-citation locator/prefix extraction** in BiblioJSON (`CitationRanges` not mapped) |
+| RefWorks Write-N-Cite | `ADDIN RW.CITE{{id Author Year; …}}` (numeric or `doc:` ids; may omit `separate`) | `ADDIN RW.BIB` rendered reference list | not supported by BiblioJSON | not supported by BiblioJSON | **Field carries only id/author/year** (+ optional `, p.…` locator): BiblioJSON creates partial entries (`author`/`date`/`locator` only); full metadata is only in rendered `RW.BIB` text |
+| Bookends (`BEC`) | `ADDIN BEC{Author, Year, Journal, Vol, Pages; …}` and shorthand variants | `ADDIN BB` wrappers / rendered reference text (not classified by `fieldBibliography`) | not supported by BiblioJSON | not supported by BiblioJSON | **Field carries shorthand only**: BiblioJSON creates partial entries (author/year/journal/pages) and extracts `\…\` backslash locators; no titles, no `ADDIN BB` full-entry parsing |
+| JabRef | no Word plugin of its own; exports to Word native `CITATION key` + MS Office Bibliography XML | `customXml/item1.xml` sources + `BIBLIOGRAPHY` field (Word native) | reference mark: `JABREF_{key} CID_{n} {id}` (wraps rendered text) | `<text:section text:name="JR_bib">` plain text | **ODT format**: pre-rendered text only in marks; BiblioJSON emits a stub `misc` entry by citation key. **DOCX**: uses Word native parser |
+| Word native | `CITATION key \l locale` | `BIBLIOGRAPHY` field; sources in `customXml/item1.xml` | not applicable | not applicable | **Very limited**: locale switch `\l`; `\s`, `\y`, `\n` switches not fully characterized; BiblioJSON resolves sources from `sourcesXml` |
+| LibreOffice native | not applicable | not applicable | `<text:bibliography-mark>` with data as attributes | `<text:bibliography>` element | **Format**: no citation-level modifier support (all metadata in element attributes) |
+
+Additional helper-coverage caveats for consumers:
+- `fieldBibliography()` recognizes a specific list of prefixes (see table above), not every bibliography marker an add-in can emit (for example Bookends `ADDIN BB`, Citavi's `ADDIN CITAVI BIBLIOGRAPHY` fields, or unversioned `MENDELEY_BIBLIOGRAPHY` SDT tags). A `false` result from `fieldBibliography`/`sdtBibliography` means only "not one of the markers this helper recognizes", **not** "no content to preserve".
+- BiblioJSON `parse()` returns only entries created from structured citation payloads plus (for Word native) `sourcesXml` and (for ODT) native attributes or stub entries. It never copies rendered reference-list paragraphs into `BibDB`. When document fidelity matters, keep rendered field display and bibliography text alongside the structured citations.
 
 ---
 
@@ -1099,6 +1423,10 @@ For detailed information about CSL cite-item properties and their usage:
 - **EndNote Support**: [https://endnote.com/support/](https://endnote.com/support/)
 - **Citavi Support**: [https://www.citavi.com/en/support](https://www.citavi.com/en/support)
 - **JabRef OpenOffice/LibreOffice Integration**: [https://docs.jabref.org/cite/openofficeintegration](https://docs.jabref.org/cite/openofficeintegration)
+- **Bookends (Sonny Software)**: [https://www.sonnysoftware.com/](https://www.sonnysoftware.com/)
+  - Bookends users' forum examples document `ADDIN BEC` Word field code variants
+- **EndNote / Reference Manager Community**: [https://community.endnote.com/](https://community.endnote.com/)
+  - Historical Clarivate support discussions distinguish `ADDIN EN.CITE` from `ADDIN REFMGR.CITE` and document travelling-library behavior
 
 ### Related Projects and Tools
 
