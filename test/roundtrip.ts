@@ -58,5 +58,23 @@ describe("Round-trip conversion tests", () => {
         const [bib1, bib2] = roundTripTest(biblatex)
         expect(bib2).to.equal(bib1)
     })
+
+    it("should preserve literal escaped braces without extra spaces", () => {
+        const biblatex = String.raw`@misc{k, title={\{001\}-planes (set \{x\})}}`
+        const db1 = new converter.BibLatexParser(biblatex).parse().entries
+        expect(
+            db1[1].fields.title.map((n: { text: string }) => n.text).join(""),
+        ).to.equal("{001}-planes (set {x})")
+
+        const exported = new converter.BibLatexExporter(db1).parse()
+        expect(exported).to.equal(
+            "@misc{k,\ntitle = {\\{001\\}-planes (set \\{x\\})}\n}",
+        )
+
+        const db2 = new converter.BibLatexParser(exported).parse().entries
+        expect(
+            db2[1].fields.title.map((n: { text: string }) => n.text).join(""),
+        ).to.equal("{001}-planes (set {x})")
+    })
     // Add more round-trip tests as needed
 })
