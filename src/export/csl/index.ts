@@ -476,8 +476,6 @@ export class CSLExporter {
                           })
                           .join(" and ")
                     : ""
-            case "f_literal":
-            case "f_long_literal":
             default:
                 return Array.isArray(fValue)
                     ? this._plainText(fValue as NodeArray)

@@ -1026,8 +1026,8 @@ describe("Additional DOCX field citation formats", () => {
         const docXml = `<?xml version="1.0" encoding="UTF-8"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:body>
-    <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>${escapeXml("ADDIN BibusRef" + bibusPayload)}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(1)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>
-    <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>${escapeXml("ADDIN REFMGR.CITE " + refmanPayload)}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(2)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>
+    <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>${escapeXml(`ADDIN BibusRef${bibusPayload}`)}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(1)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>
+    <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>${escapeXml(`ADDIN REFMGR.CITE ${refmanPayload}`)}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(2)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>
   </w:body>
 </w:document>`
         const result = converter.parseDocxCitations(docXml)
