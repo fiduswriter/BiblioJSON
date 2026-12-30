@@ -186,7 +186,7 @@ For comprehensive API documentation, see **[API.md](API.md)**.
 - `CSLExporter` — Export to CSL JSON
 
 **Document Citation Parsers:**
-- `DocxCitationsParser` — Extract citations from DOCX files (Zotero, Mendeley, EndNote, Citavi, Word native, JabRef)
+- `DocxCitationsParser` — Extract citations from DOCX files (Zotero, Mendeley, EndNote, Citavi, Word native, JabRef, Reference Manager, Bibus, RefWorks Write-N-Cite, BEC)
 - `OdtCitationsParser` — Extract citations from ODT files (Zotero, Mendeley, JabRef, LibreOffice native, EndNote)
 
 Both document citation parsers provide:

@@ -27,9 +27,22 @@
  *
  *   - EndNote               `ADDIN EN.CITE <EndNote>…</EndNote>` — XML is
  *                           either entity-escaped inline or base64-encoded in
- *                           `<w:fldData>`.  The `<record>` subtree is
- *                           converted to an EndNoteRecord object and passed to
- *                           EndNoteParser.
+ *                           `<w:fldData>` (including UTF-16/byte-swapped
+ *                           variants).  Both `<record>` and older `<MDL>`
+ *                           record subtrees are converted to EndNoteRecord
+ *                           objects and passed to EndNoteParser.
+ *
+ *   - Reference Manager     `ADDIN REFMGR.CITE` — `<Refman><Cite>` XML in
+ *                           `w:fldData` or inline in the instruction.
+ *
+ *   - Bibus                 `ADDIN BibusRef<Id>…` — inline XML fields.
+ *
+ *   - RefWorks Write-N-Cite `ADDIN RW.CITE{{id Author Year; …}}` — field
+ *                           codes carry ids/author/year; the companion
+ *                           rendered bibliography is kept by the DOCX importer.
+ *
+ *   - BEC                   `ADDIN BEC{Author, Year, Journal, …}` — shorthand
+ *                           author/year/journal/page fields.
  *
  *   - Citavi                `<w:sdt>` wrapping `ADDIN CitaviPlaceholder
  *                           {base64}`.  The base64-decoded JSON contains a
@@ -455,6 +468,14 @@ export class DocxCitationsParser {
             format = "endnote"
         } else if (upper.startsWith("ADDIN CITAVIPLACEHOLDER")) {
             format = "citavi"
+        } else if (upper.startsWith("ADDIN REFMGR.CITE")) {
+            format = "refmgr"
+        } else if (upper.startsWith("ADDIN BIBUSREF")) {
+            format = "bibus"
+        } else if (upper.startsWith("ADDIN RW.CITE")) {
+            format = "refworks"
+        } else if (upper.startsWith("ADDIN BEC{")) {
+            format = "bec"
         } else if (upper.startsWith("CITATION ")) {
             format = "word_native"
         }
@@ -505,6 +526,31 @@ export class DocxCitationsParser {
                     retrieveMetadata ? metadata : undefined,
                 )
             }
+        } else if (format === "refmgr") {
+            DocxCitationsParser.extractRefmanData(
+                instrText,
+                fldData,
+                acc,
+                retrieveMetadata ? metadata : undefined,
+            )
+        } else if (format === "bibus") {
+            DocxCitationsParser.extractBibusData(
+                instrText,
+                acc,
+                retrieveMetadata ? metadata : undefined,
+            )
+        } else if (format === "refworks") {
+            DocxCitationsParser.extractRefworksData(
+                instrText,
+                acc,
+                retrieveMetadata ? metadata : undefined,
+            )
+        } else if (format === "bec") {
+            DocxCitationsParser.extractBecData(
+                instrText,
+                acc,
+                retrieveMetadata ? metadata : undefined,
+            )
         } else if (format === "word_native") {
             // Record the key for later resolution
             const m = /^CITATION\s+(\S+)/i.exec(instrText.trim())
@@ -553,8 +599,17 @@ export class DocxCitationsParser {
 
         if (upper.startsWith("ADDIN ZOTERO_BIBL")) {
             format = "zotero"
-        } else if (upper.startsWith("ADDIN EN.REFLIST")) {
+        } else if (
+            upper.startsWith("ADDIN EN.REFLIST") ||
+            upper.startsWith("ADDIN REFMGR.REFLIST")
+        ) {
             format = "endnote"
+        } else if (upper.startsWith("ADDIN BIBUSBIBLIO")) {
+            format = "bibus"
+        } else if (upper.startsWith("ADDIN RW.BIB")) {
+            format = "refworks"
+        } else if (upper.startsWith("ADDIN MENDELEY BIBLIOGRAPHY")) {
+            format = "mendeley_legacy"
         } else if (upper.startsWith("BIBLIOGRAPHY")) {
             format = "word_native"
         }
@@ -686,6 +741,616 @@ export class DocxCitationsParser {
     }
 
     /**
+     * Parse a group of CSL records through CSLParser and merge them into the
+     * accumulator.  Used by the Bibus, Reference Manager, RefWorks and BEC
+     * field-code formats, which all embed enough data to create CSL items.
+     */
+    private static addCslRecords(
+        records: Record<string, CSLEntry>,
+        acc: CitationAccumulator,
+    ): CSLParser | null {
+        const { entries, errors, warnings, seenKeys } = acc
+        if (Object.keys(records).length === 0) return null
+        const parser = new CSLParser(records)
+        const bibDB = parser.parse()
+        errors.push(...parser.errors)
+        warnings.push(...parser.warnings)
+        for (const entry of Object.values(bibDB)) {
+            if (!seenKeys.has(entry.entry_key)) {
+                seenKeys.add(entry.entry_key)
+                entries.push(entry)
+            }
+        }
+        for (const [rawId, entryKey] of parser.rawIdToEntryKey) {
+            acc.cslRawIdToEntryKey.set(rawId, entryKey)
+        }
+        return parser
+    }
+
+    /**
+     * Extract the text content of the first matching XML element.  Deliberately
+     * regex-based so that loosely-formed manager XML (e.g. Bibus uses raw "&"
+     * characters in identifiers) can still be parsed.
+     */
+    private static extractXmlTagText(
+        xml: string,
+        tag: string,
+    ): string | undefined {
+        const m = xml.match(
+            new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, "i"),
+        )
+        if (!m) return undefined
+        const text = DocxCitationsParser.stripStyleTagsStatic(m[1]).trim()
+        return text || undefined
+    }
+
+    private static extractXmlTagTexts(xml: string, tag: string): string[] {
+        const re = new RegExp(
+            `<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`,
+            "gi",
+        )
+        const out: string[] = []
+        let m: RegExpExecArray | null
+        while ((m = re.exec(xml)) !== null) {
+            const text = DocxCitationsParser.stripStyleTagsStatic(m[1]).trim()
+            if (text) out.push(text)
+        }
+        return out
+    }
+
+    /** Parse a "Family, Given" or literal/organisation name into CSL form. */
+    private static parseCslPersonName(raw: string): Record<string, string> {
+        const name = raw.trim().replace(/\s+/g, " ")
+        if (!name) return { literal: "" }
+        const comma = name.indexOf(",")
+        if (comma > 0) {
+            const family = name.slice(0, comma).trim()
+            const given = name.slice(comma + 1).trim()
+            if (given) return { family, given }
+            return { family }
+        }
+        return { literal: name }
+    }
+
+    private static parseCslNames(text: string): Array<Record<string, string>> {
+        return text
+            .split(";")
+            .map((part) => part.trim())
+            .filter(Boolean)
+            .map((part) => DocxCitationsParser.parseCslPersonName(part))
+    }
+
+    private static parseCslDate(
+        raw: string | undefined,
+    ): { "date-parts": number[][] } | undefined {
+        if (!raw) return undefined
+        const yearMatch = raw.match(/(\d{4})/)
+        if (!yearMatch) return undefined
+        const parts: number[] = [parseInt(yearMatch[1], 10)]
+        const rest = raw.slice(yearMatch.index! + 4)
+        const nums = [...rest.matchAll(/(?:^|\/|-)(\d{1,2})(?=$|\/|-)/g)].map(
+            (m) => parseInt(m[1], 10),
+        )
+        if (nums.length > 0 && nums[0] >= 1 && nums[0] <= 12) {
+            parts.push(nums[0])
+            if (nums.length > 1 && nums[1] >= 1 && nums[1] <= 31) {
+                parts.push(nums[1])
+            }
+        }
+        return { "date-parts": [parts] }
+    }
+
+    private static monthNumber(month: string | undefined): number | undefined {
+        if (!month) return undefined
+        const names = [
+            "jan",
+            "feb",
+            "mar",
+            "apr",
+            "may",
+            "jun",
+            "jul",
+            "aug",
+            "sep",
+            "oct",
+            "nov",
+            "dec",
+        ]
+        const lower = month.trim().toLowerCase().slice(0, 3)
+        const idx = names.indexOf(lower)
+        return idx === -1 ? undefined : idx + 1
+    }
+
+    /**
+     * Decode base64 field data that may be UTF-8, UTF-16, or byte-swapped
+     * UTF-16 (EndNote versions differ).  Returns the decoded text with NUL
+     * terminators stripped.
+     */
+    private static decodeFieldDataXmlStatic(b64: string): string {
+        const binary = atob(b64.replace(/\s/g, ""))
+        const bytes = new Uint8Array(binary.length)
+        for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i)
+        }
+        let end = bytes.length
+        while (end > 0 && bytes[end - 1] === 0) end--
+        const trimmed = bytes.subarray(0, end)
+        const decode = (arr: Uint8Array) =>
+            new TextDecoder("utf-8").decode(arr).replace(/\0+$/g, "")
+
+        const direct = decode(trimmed)
+        if (direct.trimStart().startsWith("<")) return direct
+
+        if (trimmed.length >= 2 && trimmed.length % 2 === 0) {
+            const swapped = new Uint8Array(trimmed.length)
+            for (let i = 0; i < trimmed.length; i += 2) {
+                swapped[i] = trimmed[i + 1]
+                swapped[i + 1] = trimmed[i]
+            }
+            const swappedText = decode(swapped)
+            if (swappedText.trimStart().startsWith("<")) return swappedText
+        }
+
+        const le = new TextDecoder("utf-16le")
+            .decode(trimmed)
+            .replace(/\0+$/g, "")
+        if (le.trimStart().startsWith("<")) return le
+        const be = new TextDecoder("utf-16be")
+            .decode(trimmed)
+            .replace(/\0+$/g, "")
+        if (be.trimStart().startsWith("<")) return be
+        return direct
+    }
+
+    /** Extract citations from Bibus "ADDIN BibusRef<...>" fields. */
+    private static extractBibusData(
+        instrText: string,
+        acc: CitationAccumulator,
+        metadata?: CitationItemMetadata[],
+    ): void {
+        const { warnings } = acc
+        const idx = instrText.toUpperCase().indexOf("BIBUSREF")
+        if (idx === -1) return
+        const xml = instrText.slice(idx + "BIBUSREF".length).trim()
+        if (!xml) {
+            warnings.push({ type: "bibus_missing_xml" })
+            return
+        }
+
+        const get = (tag: string) =>
+            DocxCitationsParser.extractXmlTagText(xml, tag)
+        const id = get("Id") || get("Identifier") || get("Title") || "unknown"
+        const rawId = `bibus_${id}`
+        const bibTypeRaw = (get("BibliographicType") || "").toUpperCase()
+        const bibTypeMap: Record<string, string> = {
+            ARTICLE: "article-journal",
+            BOOK: "book",
+            BOOKSECTION: "chapter",
+            CHAPTER: "chapter",
+            INBOOK: "chapter",
+            THESIS: "thesis",
+            REPORT: "report",
+            WWW: "webpage",
+            WEB: "webpage",
+            ELECTRONIC: "webpage",
+            CUSTOM1: "webpage",
+            CUSTOM2: "webpage",
+            CUSTOM3: "webpage",
+            CUSTOM4: "webpage",
+        }
+        const type = bibTypeMap[bibTypeRaw] || "article"
+        const entry: CSLEntry = { id: rawId, type }
+
+        const title = get("Title")
+        if (title) entry.title = title
+        const authorText = DocxCitationsParser.extractXmlTagTexts(
+            xml,
+            "Author",
+        ).join(";")
+        if (authorText) {
+            const authors = DocxCitationsParser.parseCslNames(authorText)
+            if (authors.length) entry.author = authors
+        }
+        const journal = get("Journal")
+        if (journal) entry["container-title"] = journal
+        const year = get("Year")
+        const month = get("Month")
+        if (year) {
+            const parts = [parseInt(year.match(/\d{4}/)?.[0] || year, 10)]
+            const m = DocxCitationsParser.monthNumber(month)
+            if (Number.isFinite(parts[0])) {
+                if (m) parts.push(m)
+                entry.issued = { "date-parts": [parts] }
+            }
+        }
+        const volume = get("Volume")
+        if (volume) entry.volume = volume
+        const issue = get("Number")
+        if (issue) entry.issue = issue
+        const pages = get("Pages")
+        if (pages) entry.page = pages
+        const publisher = get("Publisher")
+        if (publisher) entry.publisher = publisher
+        const address = get("Address")
+        if (address && type !== "article-journal") {
+            entry["publisher-place"] = address
+        }
+        const url = get("URL")
+        if (url) entry.URL = url
+        const doi = get("DOI")
+        if (doi) entry.DOI = doi
+
+        DocxCitationsParser.addCslRecords({ [rawId]: entry }, acc)
+        if (metadata) {
+            metadata.push({
+                entry_key: acc.cslRawIdToEntryKey.get(rawId) ?? rawId,
+            })
+        }
+    }
+
+    /** Extract citations from Reference Manager "ADDIN REFMGR.CITE" fields. */
+    private static extractRefmanData(
+        instrText: string,
+        fldData: string | undefined,
+        acc: CitationAccumulator,
+        metadata?: CitationItemMetadata[],
+    ): void {
+        const { warnings } = acc
+        let xml = ""
+        if (fldData && fldData.length > 0) {
+            try {
+                xml = DocxCitationsParser.decodeFieldDataXmlStatic(fldData)
+            } catch {
+                warnings.push({
+                    type: "refmgr_invalid_flddata",
+                    value: fldData.slice(0, 40),
+                })
+                return
+            }
+        } else {
+            const idx = instrText.search(/<Refman\b/i)
+            if (idx !== -1) xml = instrText.slice(idx)
+        }
+        xml = xml
+            .replace(/\0+$/g, "")
+            .split("")
+            .filter((ch) => {
+                const code = ch.charCodeAt(0)
+                return !(
+                    code <= 8 ||
+                    code === 11 ||
+                    code === 12 ||
+                    (code >= 14 && code <= 31)
+                )
+            })
+            .join("")
+        if (!/<Refman\b/i.test(xml)) {
+            warnings.push({ type: "refmgr_no_xml", value: xml.slice(0, 80) })
+            return
+        }
+
+        const refTypeMap: Record<string, string> = {
+            journal: "article-journal",
+            magazine: "article-magazine",
+            newspaper: "article-newspaper",
+            book: "book",
+            "book chapter": "chapter",
+            "book section": "chapter",
+            chapter: "chapter",
+            "conference proceedings": "book",
+            "conference paper": "article",
+            proceedings: "book",
+            thesis: "thesis",
+            report: "report",
+            "online source": "webpage",
+            webpage: "webpage",
+            web: "webpage",
+            unspecified: "article",
+        }
+        const get = (xmlPart: string, tag: string) =>
+            DocxCitationsParser.extractXmlTagText(xmlPart, tag)
+
+        const records: Record<string, CSLEntry> = {}
+        const itemRawIds: string[] = []
+        const citeRe = /<Cite\b[^>]*>([\s\S]*?)<\/Cite>/gi
+        let m: RegExpExecArray | null
+        let index = 0
+        while ((m = citeRe.exec(xml)) !== null) {
+            const citeXml = m[1]
+            const mdlMatch = /<MDL\b([^>]*)>([\s\S]*?)<\/MDL>/i.exec(citeXml)
+            const mdlAttrs = mdlMatch ? mdlMatch[1] : ""
+            const mdlXml = mdlMatch ? mdlMatch[2] : ""
+            const header = mdlMatch ? citeXml.slice(0, mdlMatch.index) : citeXml
+            const recNum =
+                get(header, "RecNum") ||
+                get(mdlXml, "Ref_ID") ||
+                get(mdlXml, "RecNum") ||
+                String(index + 1)
+            const rawId = `refmgr_${recNum}`
+            itemRawIds.push(rawId)
+
+            if (!records[rawId]) {
+                const refTypeAttr = /Ref_Type\s*=\s*"([^"]*)"/i.exec(
+                    mdlAttrs,
+                )?.[1]
+                const refType = (
+                    get(mdlXml, "Ref_Type") ||
+                    refTypeAttr ||
+                    "Journal"
+                ).toLowerCase()
+                const type = refTypeMap[refType] || "article"
+                const entry: CSLEntry = { id: rawId, type }
+                const title =
+                    get(mdlXml, "Title_Primary") ||
+                    get(mdlXml, "Title") ||
+                    get(header, "IDText")
+                if (title) entry.title = title
+                const authors = DocxCitationsParser.extractXmlTagTexts(
+                    mdlXml,
+                    "Authors_Primary",
+                ).map((name) => DocxCitationsParser.parseCslPersonName(name))
+                if (authors.length) entry.author = authors
+                const journal =
+                    get(mdlXml, "ZZ_JournalFull") ||
+                    get(mdlXml, "Periodical") ||
+                    get(mdlXml, "Journal")
+                if (journal) entry["container-title"] = journal
+                const dateRaw =
+                    get(mdlXml, "Date_Primary") || get(header, "Year")
+                const date = DocxCitationsParser.parseCslDate(dateRaw)
+                if (date) entry.issued = date
+                const volume = get(mdlXml, "Volume")
+                if (volume) entry.volume = volume
+                const issue = get(mdlXml, "Issue") || get(mdlXml, "Number")
+                if (issue) entry.issue = issue
+                const start = get(mdlXml, "Start_Page")
+                const end = get(mdlXml, "End_Page")
+                const pages =
+                    get(mdlXml, "Pages") ||
+                    (start ? (end ? `${start}-${end}` : start) : undefined)
+                if (pages) entry.page = pages
+                const publisher = get(mdlXml, "Publisher")
+                if (publisher) entry.publisher = publisher
+                if (type === "book" || type === "chapter") {
+                    const place = get(mdlXml, "Address")
+                    if (place) entry["publisher-place"] = place
+                }
+                const doiText = get(mdlXml, "Misc_3") || get(mdlXml, "DOI")
+                if (doiText) {
+                    const doiMatch = doiText.match(/10\.\d{4,9}\/[^\s;]+/)
+                    if (doiMatch) entry.DOI = doiMatch[0]
+                }
+                const webUrl = get(mdlXml, "Web_URL")
+                if (webUrl) {
+                    if (/^https?:\/\//i.test(webUrl)) entry.URL = webUrl
+                }
+                const isbn = get(mdlXml, "ISBN")
+                if (isbn) entry.ISBN = isbn
+                const issn = get(mdlXml, "ISSN")
+                if (issn) entry.ISSN = issn
+                records[rawId] = entry
+            }
+            index++
+        }
+
+        DocxCitationsParser.addCslRecords(records, acc)
+        if (metadata) {
+            for (const rawId of itemRawIds) {
+                metadata.push({
+                    entry_key: acc.cslRawIdToEntryKey.get(rawId) ?? rawId,
+                })
+            }
+        }
+        if (itemRawIds.length === 0) {
+            warnings.push({ type: "refmgr_no_cites", value: xml.slice(0, 80) })
+        }
+    }
+
+    /**
+     * Extract minimal citation entries from RefWorks Write-N-Cite fields
+     * (`ADDIN RW.CITE{{id Author Year; ...}}`).  The field format carries only
+     * numeric ids, author names and years; full details live in the companion
+     * RW.BIB rendered bibliography, which the DOCX importer keeps as body text.
+     */
+    private static extractRefworksData(
+        instrText: string,
+        acc: CitationAccumulator,
+        metadata?: CitationItemMetadata[],
+    ): void {
+        const { warnings } = acc
+        const m = /RW\.CITE\s*\{\{?([\s\S]*?)\}\}?/i.exec(instrText)
+        if (!m) {
+            warnings.push({ type: "refworks_missing_payload" })
+            return
+        }
+        const records: Record<string, CSLEntry> = {}
+        const itemRawIds: string[] = []
+        for (const segment of m[1].split(";")) {
+            const item = segment.trim()
+            if (!item) continue
+            const idMatch = /^(\d+)\s+([\s\S]*)$/.exec(item)
+            if (!idMatch) continue
+            const numericId = idMatch[1]
+            const rest = idMatch[2].trim()
+            let authorText = rest
+            let year: string | undefined
+            const yearMatch = /^(.*?)\s+((?:18|19|20)\d{2})\s*$/.exec(rest)
+            if (yearMatch) {
+                authorText = yearMatch[1].trim()
+                year = yearMatch[2]
+            } else {
+                authorText = rest
+                    .replace(/\s*\[No\s*Information\]\s*$/i, "")
+                    .trim()
+            }
+            const rawId = `refworks_${numericId}`
+            itemRawIds.push(rawId)
+            if (!records[rawId]) {
+                const entry: CSLEntry = { id: rawId, type: "article" }
+                if (authorText && !/^\[No\s*Information\]$/i.test(authorText)) {
+                    entry.author = [
+                        DocxCitationsParser.parseCslPersonName(authorText),
+                    ]
+                }
+                if (year)
+                    entry.issued = { "date-parts": [[parseInt(year, 10)]] }
+                records[rawId] = entry
+            }
+        }
+        DocxCitationsParser.addCslRecords(records, acc)
+        if (metadata) {
+            for (const rawId of itemRawIds) {
+                metadata.push({
+                    entry_key: acc.cslRawIdToEntryKey.get(rawId) ?? rawId,
+                })
+            }
+        }
+        if (itemRawIds.length === 0) {
+            warnings.push({
+                type: "refworks_no_cites",
+                value: instrText.slice(0, 80),
+            })
+        }
+    }
+
+    /**
+     * Extract minimal citation entries from `ADDIN BEC{Author, Year, Journal,
+     * Volume, Pages; ...}` fields.  BEC fields only contain abbreviated
+     * citation data; the importer keeps the rendered reference list as body
+     * text alongside the structured citations.
+     */
+    private static extractBecData(
+        instrText: string,
+        acc: CitationAccumulator,
+        metadata?: CitationItemMetadata[],
+    ): void {
+        const { warnings } = acc
+        const m = /BEC\s*\{([\s\S]*)\}/i.exec(instrText)
+        if (!m) {
+            warnings.push({ type: "bec_missing_payload" })
+            return
+        }
+        const splitCommas = (text: string): string[] => {
+            const parts: string[] = []
+            let depth = 0
+            let current = ""
+            for (const ch of text) {
+                if (ch === "(") depth++
+                else if (ch === ")") depth = Math.max(0, depth - 1)
+                if (ch === "," && depth === 0) {
+                    parts.push(current.trim())
+                    current = ""
+                } else {
+                    current += ch
+                }
+            }
+            if (current.trim()) parts.push(current.trim())
+            return parts
+        }
+
+        const parseBecAuthor = (raw: string): Array<Record<string, string>> => {
+            const cleaned = raw.replace(/\s+et\s+al\.?$/i, "").trim()
+            if (!cleaned) return []
+            if (/\([^)]*\)/.test(cleaned) && !/,/.test(cleaned)) {
+                return [{ literal: cleaned }]
+            }
+            const names = cleaned
+                .split(/\s+and\s+/i)
+                .map((n) => n.trim())
+                .filter(Boolean)
+            return names.map((name) =>
+                DocxCitationsParser.parseCslPersonName(name),
+            )
+        }
+
+        const records: Record<string, CSLEntry> = {}
+        const itemRawIds: string[] = []
+        for (const segment of m[1].split(";")) {
+            const cleaned = segment.trim()
+            if (!cleaned) continue
+            const parts = splitCommas(cleaned)
+            if (parts.length === 0) continue
+            let authorText: string | undefined
+            let yearText: string | undefined
+            let restStart = 1
+            if (/^(?:18|19|20)\d{2}$/.test(parts[0])) {
+                yearText = parts[0]
+                restStart = 1
+            } else if (
+                parts.length > 1 &&
+                /^(?:18|19|20)\d{2}$/.test(parts[1])
+            ) {
+                authorText = parts[0]
+                yearText = parts[1]
+                restStart = 2
+            } else if (/\s(?:18|19|20)\d{2}$/.test(parts[0])) {
+                const ym = /^(.*?)\s+((?:18|19|20)\d{2})$/.exec(parts[0])
+                if (ym) {
+                    authorText = ym[1]
+                    yearText = ym[2]
+                }
+                restStart = 1
+            } else {
+                authorText = parts[0]
+                restStart = 1
+                if (parts[1] && /^(?:18|19|20)\d{2}$/.test(parts[1])) {
+                    yearText = parts[1]
+                    restStart = 2
+                }
+            }
+            const remaining = parts.slice(restStart)
+            const journal = remaining[0]
+            let volume: string | undefined
+            let page: string | undefined
+            if (remaining[1] && /^\d|^[ivxlcdm]+$/i.test(remaining[1])) {
+                volume = remaining[1]
+                if (remaining[2]) page = remaining[2]
+            } else if (remaining[2]) {
+                // Unexpected shape; keep any page-like later values out to avoid
+                // misclassifying journal titles as volume/page.
+                page = undefined
+            }
+            const rawId = `bec_${cleaned
+                .toLowerCase()
+                .replace(/[^a-z0-9]+/g, "_")
+                .replace(/^_+|_+$/g, "")
+                .slice(0, 120)}`
+            itemRawIds.push(rawId)
+            if (!records[rawId]) {
+                const entry: CSLEntry = {
+                    id: rawId,
+                    type: journal ? "article-journal" : "article",
+                }
+                if (authorText) {
+                    const authors = parseBecAuthor(authorText)
+                    if (authors.length) entry.author = authors
+                }
+                if (yearText) {
+                    entry.issued = { "date-parts": [[parseInt(yearText, 10)]] }
+                }
+                if (journal) entry["container-title"] = journal
+                if (volume) entry.volume = volume
+                if (page) entry.page = page
+                records[rawId] = entry
+            }
+        }
+        DocxCitationsParser.addCslRecords(records, acc)
+        if (metadata) {
+            for (const rawId of itemRawIds) {
+                metadata.push({
+                    entry_key: acc.cslRawIdToEntryKey.get(rawId) ?? rawId,
+                })
+            }
+        }
+        if (itemRawIds.length === 0) {
+            warnings.push({
+                type: "bec_no_cites",
+                value: instrText.slice(0, 80),
+            })
+        }
+    }
+
+    /**
      * Extract EndNote citation data.
      */
     private static extractEndNoteData(
@@ -699,7 +1364,8 @@ export class DocxCitationsParser {
 
         if (fldData && fldData.length > 0) {
             try {
-                xmlPayload = DocxCitationsParser.decodeBase64Static(fldData)
+                xmlPayload =
+                    DocxCitationsParser.decodeFieldDataXmlStatic(fldData)
             } catch {
                 warnings.push({
                     type: "endnote_invalid_flddata",
@@ -905,10 +1571,19 @@ export class DocxCitationsParser {
             const citeAttrs = citeMatch[1] ?? ""
             const citeXml = citeMatch[2]
             const recordMatch = /<record>([\s\S]*?)<\/record>/.exec(citeXml)
-            if (recordMatch) {
-                const record = DocxCitationsParser.parseEndNoteRecordXml(
-                    recordMatch[0],
-                )
+            const mdlMatch = recordMatch
+                ? null
+                : /<MDL\b[^>]*>[\s\S]*?<\/MDL>/i.exec(citeXml)
+            if (recordMatch || mdlMatch) {
+                const bodyStart = recordMatch
+                    ? recordMatch.index
+                    : mdlMatch!.index
+                const record = recordMatch
+                    ? DocxCitationsParser.parseEndNoteRecordXml(recordMatch[0])
+                    : DocxCitationsParser.parseEndNoteMdlXml(
+                          mdlMatch![0],
+                          citeXml.slice(0, bodyStart),
+                      )
                 const key = String(record["rec-number"] ?? "")
                 if (key && !seenKeys.has(key)) {
                     records.push(record)
@@ -923,15 +1598,11 @@ export class DocxCitationsParser {
 
                     // Only search for citation-level fields (Prefix, Suffix,
                     // Pages) in the portion of <Cite> that comes *before* the
-                    // embedded <record> element.  The <record> block contains
-                    // the reference's own <pages> field, and matching against
-                    // the full citeXml would confuse the reference page range
-                    // with a per-citation locator.
-                    const recordStart = citeXml.indexOf("<record>")
-                    const citeHeader =
-                        recordStart === -1
-                            ? citeXml
-                            : citeXml.slice(0, recordStart)
+                    // embedded <record>/<MDL> element.  The record block
+                    // contains the reference's own <pages> field, and matching
+                    // against the full citeXml would confuse the reference page
+                    // range with a per-citation locator.
+                    const citeHeader = citeXml.slice(0, bodyStart)
 
                     const prefixMatch =
                         /<Prefix[^>]*>([\s\S]*?)<\/Prefix>/i.exec(citeHeader)
@@ -989,6 +1660,153 @@ export class DocxCitationsParser {
                 metadata.push(meta)
             }
         }
+    }
+
+    /**
+     * Parse the older EndNote "<MDL>" record variant (uppercase tags, used by
+     * some older Cite While You Write versions).  It carries the same data as
+     * a normal <record> but in a flat uppercase schema.
+     */
+    private static parseEndNoteMdlXml(
+        mdlXml: string,
+        headerXml: string,
+    ): EndNoteRecord {
+        const record: EndNoteRecord = {}
+        const get = (tag: string) =>
+            DocxCitationsParser.extractXmlTagText(mdlXml, tag)
+        const refTypeCode = get("REFERENCE_TYPE") || get("REF_TYPE") || ""
+        const refTypeMap: Record<string, string> = {
+            "0": "Journal Article",
+            "1": "Book",
+            "2": "Book Section",
+            "3": "Thesis",
+            "4": "Conference Proceedings",
+            "5": "Conference Paper",
+            "6": "Report",
+            "7": "Web Page",
+            "8": "Generic",
+            "9": "Computer Program",
+            "10": "Manuscript",
+            "11": "Magazine Article",
+            "12": "Newspaper Article",
+            "13": "Patent",
+            "14": "Personal Communication",
+            "15": "Map",
+            "16": "Audiovisual Material",
+            "17": "Journal Article",
+            "18": "Unpublished Work",
+        }
+        const refTypeName = get("REF_TYPE") || refTypeMap[refTypeCode] || ""
+        if (refTypeCode || refTypeName) {
+            record["ref-type"] = {
+                name: refTypeName,
+                "#text": refTypeCode,
+            }
+        }
+        const recNum =
+            get("REC_ID") ||
+            get("REC_NUMBER") ||
+            DocxCitationsParser.extractXmlTagText(headerXml, "RecNum") ||
+            DocxCitationsParser.extractXmlTagText(headerXml, "RecNum") ||
+            ""
+        if (recNum) record["rec-number"] = recNum
+
+        const titles: Record<string, { "#text": string }> = {}
+        const title = get("TITLE")
+        if (title) titles.title = { "#text": title }
+        const secondaryTitle = get("SECONDARY_TITLE")
+        if (secondaryTitle)
+            titles["secondary-title"] = { "#text": secondaryTitle }
+        const tertiaryTitle = get("TERTIARY_TITLE")
+        if (tertiaryTitle) titles["tertiary-title"] = { "#text": tertiaryTitle }
+        const shortTitle = get("SHORT_TITLE")
+        if (shortTitle) titles["short-title"] = { "#text": shortTitle }
+        if (Object.keys(titles).length > 0) record.titles = titles
+
+        const contributors: Record<string, unknown> = {}
+        const authorsBlock =
+            /<AUTHORS\b[^>]*>([\s\S]*?)<\/AUTHORS>/i.exec(mdlXml)?.[1] || ""
+        const authorTexts = DocxCitationsParser.extractXmlTagTexts(
+            authorsBlock,
+            "AUTHOR",
+        )
+        if (authorTexts.length > 0) {
+            contributors.authors = {
+                author: authorTexts.map((text) => ({ "#text": text })),
+            }
+        }
+        const editorsBlock =
+            /<(?:EDITORS|SECONDARY_AUTHORS)\b[^>]*>([\s\S]*?)<\/(?:EDITORS|SECONDARY_AUTHORS)>/i.exec(
+                mdlXml,
+            )?.[1] || ""
+        const editorTexts = DocxCitationsParser.extractXmlTagTexts(
+            editorsBlock,
+            "EDITOR",
+        )
+        if (editorTexts.length > 0) {
+            contributors["secondary-authors"] = {
+                author: editorTexts.map((text) => ({ "#text": text })),
+            }
+        }
+        if (Object.keys(contributors).length > 0) {
+            record.contributors = contributors as EndNoteRecord["contributors"]
+        }
+
+        const scalarMap: Array<[string, string]> = [
+            ["pages", "PAGES"],
+            ["volume", "VOLUME"],
+            ["number", "NUMBER"],
+            ["issue", "ISSUE"],
+            ["edition", "EDITION"],
+            ["publisher", "PUBLISHER"],
+            ["isbn", "ISBN"],
+            ["issn", "ISSN"],
+            ["abstract", "ABSTRACT"],
+            ["language", "LANGUAGE"],
+            ["label", "LABEL"],
+            ["electronic-resource-num", "DOI"],
+            ["accession-num", "ACCESSION_NUMBER"],
+        ]
+        for (const [recordKey, tag] of scalarMap) {
+            const value = get(tag)
+            if (value) {
+                ;(record as Record<string, unknown>)[recordKey] = {
+                    "#text": value,
+                }
+            }
+        }
+        const pubLocation = get("PLACE") || get("PUB_LOCATION")
+        if (pubLocation) record["pub-location"] = { "#text": pubLocation }
+        const authAddress = get("AUTHOR_ADDRESS")
+        if (authAddress) record["auth-address"] = authAddress
+
+        const yearText =
+            get("YEAR") ||
+            get("DATE")?.match(/\b(\d{4})\b/)?.[1] ||
+            get("DATE_PRIMARY")
+        if (yearText) {
+            record.dates = { year: { "#text": yearText } }
+        }
+
+        const keywordsBlock =
+            /<KEYWORDS\b[^>]*>([\s\S]*?)<\/KEYWORDS>/i.exec(mdlXml)?.[1] || ""
+        const keywordTexts = DocxCitationsParser.extractXmlTagTexts(
+            keywordsBlock,
+            "KEYWORD",
+        )
+        if (keywordTexts.length > 0) {
+            record.keywords = {
+                keyword: keywordTexts.map((text) => ({ "#text": text })),
+            }
+        }
+
+        const url = get("URL") || get("WEB_URL")
+        if (url) {
+            record.urls = {
+                "web-urls": { url: { "#text": url } },
+            }
+        }
+        return record
     }
 
     /**

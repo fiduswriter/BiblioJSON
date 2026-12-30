@@ -307,7 +307,7 @@ const cslData = exporter.parse()
 
 ### DocxCitationsParser
 
-Extracts bibliographic citations from DOCX document XML. Supports Zotero, Mendeley, EndNote, Citavi, Word native, and JabRef citations.
+Extracts bibliographic citations from DOCX document XML. Supports Zotero, Mendeley, EndNote, Citavi, Word native, JabRef, Reference Manager, Bibus, RefWorks Write-N-Cite, and BEC citations.
 
 #### Constructor
 
@@ -441,7 +441,7 @@ static fieldCitation(
 - `retrieve`: If `true` (default), extract full citation data; if `false`, only check presence
 - `retrieveMetadata`: If `true`, populate `result.metadata` with per-item citation metadata (locators, prefixes, etc.)
 - `extractWordNative`: Whether to immediately extract Word-native citations (default: `true`). Set to `false` when using the full document parser, which defers extraction to `parseSourcesXml()`
-- `fldData`: Optional base64-encoded field data (used by EndNote)
+- `fldData`: Optional base64-encoded field data (used by EndNote and Reference Manager)
 - `options`: Parser options
   - `sourcesXml`: Contents of `customXml/item1.xml` (required for Word native/JabRef citations)
 - `acc`: Optional accumulator object to share state across multiple calls (default: a fresh accumulator). See `CitationAccumulator`.
@@ -451,9 +451,13 @@ static fieldCitation(
 **Supported formats:**
 - `zotero`: Zotero field codes (`ADDIN ZOTERO_ITEM CSL_CITATION`)
 - `mendeley_legacy`: Mendeley Desktop legacy (`ADDIN CSL_CITATION`)
-- `endnote`: EndNote field codes (`ADDIN EN.CITE`)
+- `endnote`: EndNote field codes (`ADDIN EN.CITE`; inline, `w:fldData`, and older `<MDL>` XML)
 - `citavi`: Citavi field codes (older versions, `ADDIN CitaviPlaceholder`)
 - `word_native`: Word native/JabRef (`CITATION key`)
+- `refmgr`: Reference Manager (`ADDIN REFMGR.CITE`, `<Refman>` XML in `fldData` or inline)
+- `bibus`: Bibus (`ADDIN BibusRef` inline XML)
+- `refworks`: RefWorks Write-N-Cite (`ADDIN RW.CITE{{...}}`; fields carry ids, author, and year only)
+- `bec`: BEC shorthand (`ADDIN BEC{...}`; fields carry abbreviated author/year/journal/page data only)
 
 **Examples:**
 

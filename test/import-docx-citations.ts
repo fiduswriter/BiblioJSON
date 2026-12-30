@@ -843,3 +843,161 @@ describe("Static utility methods", () => {
         })
     })
 })
+
+describe("Additional DOCX field citation formats", () => {
+    it("extracts BibusRef XML citations and decodes raw ampersands", () => {
+        const instr =
+            "ADDIN BibusRef<Id>81</Id>" +
+            "<Identifier>Goodman&amp;Gilman</Identifier>" +
+            "<BibliographicType>ARTICLE</BibliographicType>" +
+            "<Author>Oubre, A Y;Carlson, T J</Author>" +
+            "<Journal>Diabetologia</Journal><Month>May</Month>" +
+            "<Number>5</Number><Pages>614-7</Pages><Volume>40</Volume>" +
+            "<Year>1997</Year><Title>From plant to patient</Title>" +
+            "<URL>https://example.org/article</URL>"
+        const result = converter.DocxCitationsParser.fieldCitation(
+            instr,
+            true,
+            true,
+        )
+        expect(result.isCitation).to.equal(true)
+        expect(result.format).to.equal("bibus")
+        const entries = Object.values(result.entries || {})
+        expect(entries).to.have.lengthOf(1)
+        expect(entries[0].bib_type).to.equal("article-journal")
+        expect(entries[0].fields.author).to.have.lengthOf(2)
+        expect(result.metadata).to.have.lengthOf(1)
+        expect(result.metadata?.[0].entry_key).to.equal(entries[0].entry_key)
+
+        const bookInstr =
+            "ADDIN BibusRef<Id>108</Id><Identifier>Goodman&Gilman</Identifier>" +
+            "<BibliographicType>BOOK</BibliographicType>" +
+            "<Author>Brunton, LL</Author><Title>Goodman & Gilman</Title><Year>2011</Year>"
+        const book = converter.DocxCitationsParser.fieldCitation(
+            bookInstr,
+            true,
+            true,
+        )
+        expect(Object.keys(book.entries || {})).to.have.lengthOf(1)
+        expect(Object.values(book.entries || {})[0].bib_type).to.equal("book")
+    })
+
+    it("extracts Reference Manager REFMGR.CITE data from fldData and inline XML", () => {
+        const refmanXml =
+            "<Refman><Cite><Author>Malmberg</Author><Year>1995</Year>" +
+            "<RecNum>11388</RecNum>" +
+            "<IDText>Randomized trial of insulin-glucose infusion</IDText>" +
+            '<MDL Ref_Type="Journal">' +
+            "<Title_Primary>Randomized trial of insulin-glucose infusion</Title_Primary>" +
+            "<Authors_Primary>Malmberg,K.</Authors_Primary>" +
+            "<Authors_Primary>Ryden,L.</Authors_Primary>" +
+            "<Periodical>J Am Coll Cardiol</Periodical>" +
+            "<Date_Primary>1995/7</Date_Primary><Volume>26</Volume><Issue>1</Issue>" +
+            "<Start_Page>57</Start_Page><End_Page>65</End_Page>" +
+            "</MDL></Cite></Refman>"
+        const b64 = btoa(`${refmanXml}\0`)
+        const fromData = converter.DocxCitationsParser.fieldCitation(
+            " ADDIN REFMGR.CITE ",
+            true,
+            true,
+            true,
+            b64,
+        )
+        expect(fromData.isCitation).to.equal(true)
+        expect(fromData.format).to.equal("refmgr")
+        const entries = Object.values(fromData.entries || {})
+        expect(entries).to.have.lengthOf(1)
+        expect(entries[0].fields.author).to.have.lengthOf(2)
+        expect(entries[0].fields.journaltitle).to.be.ok
+        expect(entries[0].fields.pages).to.be.ok
+        expect(fromData.metadata?.[0].entry_key).to.equal(entries[0].entry_key)
+
+        const inline = converter.DocxCitationsParser.fieldCitation(
+            ` ADDIN REFMGR.CITE ${refmanXml} `,
+            true,
+            true,
+        )
+        expect(Object.keys(inline.entries || {})).to.have.lengthOf(1)
+    })
+
+    it("extracts RefWorks RW.CITE and BEC shorthand citations", () => {
+        const rw = converter.DocxCitationsParser.fieldCitation(
+            "ADDIN RW.CITE{{837 Alexander,Eric N. 2004; 838 Blume,Arthur W. 2003}}",
+            true,
+            true,
+        )
+        expect(rw.isCitation).to.equal(true)
+        expect(rw.format).to.equal("refworks")
+        expect(Object.keys(rw.entries || {})).to.have.lengthOf(2)
+        expect(rw.metadata).to.have.lengthOf(2)
+
+        const bec = converter.DocxCitationsParser.fieldCitation(
+            "ADDIN BEC{Lear, 2007, Health Aff (Millwood), 26, 409-19; Fiscella and Kitzman, 2009, Pediatrics, 123, 1073-80}",
+            true,
+            true,
+        )
+        expect(bec.isCitation).to.equal(true)
+        expect(bec.format).to.equal("bec")
+        expect(Object.keys(bec.entries || {})).to.have.lengthOf(2)
+        expect(bec.metadata).to.have.lengthOf(2)
+    })
+
+    it("parses older EndNote MDL records and byte-swapped fldData", () => {
+        const mdlInstr =
+            " ADDIN EN.CITE <EndNote><Cite><Author>Kaleta</Author><Year>2003</Year>" +
+            "<RecNum>55</RecNum><MDL><REFERENCE_TYPE>0</REFERENCE_TYPE>" +
+            "<VOLUME>32</VOLUME><NUMBER>5</NUMBER><YEAR>2003</YEAR>" +
+            "<PAGES>435-61</PAGES><TITLE>Avian host range</TITLE>" +
+            "<AUTHORS><AUTHOR>Kaleta, E. F.</AUTHOR><AUTHOR>Taday, E. M.</AUTHOR></AUTHORS>" +
+            "<SECONDARY_TITLE>Avian Pathol</SECONDARY_TITLE></MDL></Cite></EndNote>"
+        const mdl = converter.DocxCitationsParser.fieldCitation(
+            mdlInstr,
+            true,
+            true,
+        )
+        expect(mdl.format).to.equal("endnote")
+        expect(Object.keys(mdl.entries || {})).to.have.lengthOf(1)
+        expect(mdl.metadata).to.have.lengthOf(1)
+
+        const xml =
+            "<EndNote><Cite><Author>Devereux</Author><Year>2006</Year><RecNum>3</RecNum>" +
+            '<record><rec-number>3</rec-number><ref-type name="Journal Article">17</ref-type>' +
+            "<titles><title>Swapped field data</title></titles>" +
+            "<contributors><authors><author>Devereux</author></authors></contributors>" +
+            "<dates><year>2006</year></dates></record></Cite></EndNote>"
+        const ascii = btoa(xml)
+        const raw = atob(ascii)
+        const swapped: string[] = []
+        for (let i = 0; i + 1 < raw.length; i += 2) {
+            swapped.push(raw[i + 1], raw[i])
+        }
+        const swappedB64 = btoa(swapped.join(""))
+        const swappedResult = converter.DocxCitationsParser.fieldCitation(
+            " ADDIN EN.CITE ",
+            true,
+            true,
+            true,
+            swappedB64,
+        )
+        expect(
+            swappedResult.entries && Object.keys(swappedResult.entries),
+        ).to.have.lengthOf(1)
+    })
+
+    it("treats bibliography reference-list fields as bibliography, not citations", () => {
+        for (const instr of [
+            " ADDIN EN.REFLIST ",
+            " ADDIN REFMGR.REFLIST ",
+            ' ADDIN ZOTERO_BIBL {"custom":[]} CSL_BIBLIOGRAPHY ',
+        ]) {
+            expect(
+                converter.DocxCitationsParser.fieldCitation(instr, false)
+                    .isCitation,
+            ).to.equal(false)
+            expect(
+                converter.DocxCitationsParser.fieldBibliography(instr)
+                    .isBibliography,
+            ).to.equal(true)
+        }
+    })
+})
