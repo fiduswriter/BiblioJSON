@@ -139,7 +139,9 @@ export class BibLatexLiteralParser {
                                 if (
                                     this.inCasePreserve ===
                                         this.braceLevel - 1 &&
-                                    this.string[this.si - 1] === "{" &&
+                                    this.string[
+                                        this.si - command[0].length - 1
+                                    ] === "{" &&
                                     this.currentMarks[
                                         this.currentMarks.length - 1
                                     ].type === "nocase"
