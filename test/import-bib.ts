@@ -139,4 +139,56 @@ verifyIncludeRawText(
     path.join(fixtures, "arXiv identifiers in BibLaTeX export #460.bibtex.bib"),
 )
 
+describe("nocase nesting (#104)", () => {
+    it("preserves nocase protection around inline formatting commands", () => {
+        const input = String.raw`@article{Adams2001,
+            title = {{The \emph{physical} volcanology of the 1600 eruption of Huaynaputina, southern Peru}},
+        }`
+        const parsed = converter.parse(input, { includeUnusedNocase: true })
+        expect(parsed.entries["1"].fields.title).to.deep.equal([
+            { type: "text", text: "The ", marks: [{ type: "nocase" }] },
+            {
+                type: "text",
+                text: "physical",
+                marks: [{ type: "nocase" }, { type: "em" }],
+            },
+            {
+                type: "text",
+                text: " volcanology of the 1600 eruption of Huaynaputina, southern Peru",
+                marks: [{ type: "nocase" }],
+            },
+        ])
+    })
+
+    it("preserves nocase when inline commands contain uppercase text", () => {
+        const input = String.raw`@article{k,
+            title = {{The \emph{Physical} Volcanology}},
+        }`
+        const parsed = converter.parse(input)
+        expect(parsed.entries["1"].fields.title).to.deep.equal([
+            { type: "text", text: "The ", marks: [{ type: "nocase" }] },
+            {
+                type: "text",
+                text: "Physical",
+                marks: [{ type: "nocase" }, { type: "em" }],
+            },
+            {
+                type: "text",
+                text: " Volcanology",
+                marks: [{ type: "nocase" }],
+            },
+        ])
+    })
+
+    it("still removes nocase when a command immediately follows the opening brace", () => {
+        const input = String.raw`@article{k,
+            title = {{\emph{Physical}}},
+        }`
+        const parsed = converter.parse(input)
+        expect(parsed.entries["1"].fields.title).to.deep.equal([
+            { type: "text", text: "Physical", marks: [{ type: "em" }] },
+        ])
+    })
+})
+
 Promise.all(promised)
